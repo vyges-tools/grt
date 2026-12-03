@@ -786,7 +786,7 @@ mod tests {
         assert_eq!(combined, a, "the association the fold must not use");
         // the same through the scene fold the read uses: load 0's max paths, scene 0 then scene 1
         let path = |slack: f32, mm: usize| vyges_sta::search::Path {
-            tag: vyges_sta::search::Tag { rf: 0, mm, clk_edge: None, is_clock: false, crpr: None, states: Default::default(), latency: 0, segment_start: false },
+            tag: vyges_sta::search::Tag::new(vyges_sta::search::TagData { rf: 0, mm, clk_edge: None, is_clock: false, crpr: None, states: Default::default(), latency: 0, segment_start: false }),
             arrival: 0.0,
             required: slack,
             prev: None,
@@ -803,7 +803,7 @@ mod tests {
     #[test]
     fn the_timer_stats_line_counts_the_paths() {
         let path = vyges_sta::search::Path {
-            tag: vyges_sta::search::Tag { rf: 0, mm: vyges_sta::liberty::MAX, clk_edge: None, is_clock: false, crpr: None, states: Default::default(), latency: 0, segment_start: false },
+            tag: vyges_sta::search::Tag::new(vyges_sta::search::TagData { rf: 0, mm: vyges_sta::liberty::MAX, clk_edge: None, is_clock: false, crpr: None, states: Default::default(), latency: 0, segment_start: false }),
             arrival: 0.0,
             required: 1.0,
             prev: None,
