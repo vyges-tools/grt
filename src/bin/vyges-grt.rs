@@ -2390,14 +2390,13 @@ fn run(job: &Value) -> Result<Value, Fail> {
     Ok(json!({ "status": "routed", "global_route": calls, "log": log.0.lines() }))
 }
 
-/// The binary allocates through mimalloc, as the reference allocates through the tcmalloc its
-/// Bazel build links (`malloc = @tcmalloc`); see Cargo.toml for the pin.
-/// Not when this file is built into the library as `cli_main` (feature `suite`): the suite
-/// binary that links the library defines the allocator itself.
-/// Not without feature `mimalloc` either (`cli-core` alone: the system allocator, for profiling).
-#[cfg(all(feature = "mimalloc", not(feature = "suite")))]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+// On Linux the whole binary (Rust, C and C++) allocates through TCMalloc, as the reference does: naming
+// the crate links it in place of `malloc` and `operator new`. See Cargo.toml for the pin.
+// Not when this file is built into the library as `cli_main` (feature `suite`): the suite's binaries link
+// it themselves.
+// Not without feature `tcmalloc` either (`cli-core` alone: the system allocator, for profiling).
+#[cfg(all(feature = "tcmalloc", not(feature = "suite")))]
+extern crate vyges_tcmalloc_lib;
 
 pub fn main() -> ExitCode {
     // ⛔ First: the old variables onto their debug groups, before any Logger or stage exists.
