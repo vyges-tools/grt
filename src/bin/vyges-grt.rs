@@ -1535,6 +1535,12 @@ fn run(job: &Value) -> Result<Value, Fail> {
     }
     // The same guides whole — via layer and pin flags included — for antenna checking.
     let mut db_guides: BTreeMap<String, Vec<vyges_grt::Guide>> = db_guides_seed;
+    // `dbDatabase::beginEco` … `undoEco`: the guides each open level journaled, the instances it
+    // moved (the database journals the moves itself), and the first edit inside it whose undo is
+    // not modelled.
+    let mut guide_eco = GuideEco::default();
+    let mut eco_moves: Vec<Vec<String>> = Vec::new();
+    let mut eco_unmodelled: Option<String> = None;
     let mut parasitics: BTreeMap<String, vyges_grt::parasitics::Network> = BTreeMap::new();
     let mut parasitic_pins: BTreeMap<String, Vec<vyges_grt::parasitics::PinGridLocation>> = BTreeMap::new();
     let mut routed_parasitics: BTreeMap<String, vyges_grt::parasitics::Network> = BTreeMap::new();
@@ -1649,6 +1655,9 @@ fn run(job: &Value) -> Result<Value, Fail> {
                     (&mut log as &mut dyn vyges_grt::log::Sink).warn("GRT", 717, "-critical_nets_percentage, -resistance_aware and -res_aware_nets_percentage apply to FastRoute only; CUGR is timing driven whenever timing is available.");
                 }
                 congestion_only_check(step)?;
+                if guide_eco.is_open() && !step["incremental"].is_string() {
+                    eco_unmodelled.get_or_insert_with(|| "a global_route outside an incremental bracket inside an ECO".into());
+                }
                 opts.verbose = step["verbose"].as_bool().unwrap_or(false);
                 opts.allow_congestion = step["allow_congestion"].as_bool().unwrap_or(false);
                 if let Some([x, y]) = step["grid_origin"].as_array().map(Vec::as_slice) {
@@ -1725,8 +1734,8 @@ fn run(job: &Value) -> Result<Value, Fail> {
                         gcell_grid = Some(((c.design.die.x.low, c.grid.x_size as i32, step_g), (c.design.die.y.low, c.grid.y_size as i32, step_g)));
                         saved.extend(vyges_grt::save_guides(&cg.net_routes, &cg.jumper_grid.grid, &cg.save).map_err(|e| err(format!("{e:?}")))?);
                         for ng in saved {
-                            guides.insert(ng.net.clone(), ng.guides.iter().map(|x| (x.box_.x_min, x.box_.y_min, x.box_.x_max, x.box_.y_max, cg.layer_names[&x.layer].clone())).collect());
-                            db_guides.insert(ng.net.clone(), ng.guides);
+                            let named = ng.guides.iter().map(|x| (x.box_.x_min, x.box_.y_min, x.box_.x_max, x.box_.y_max, cg.layer_names[&x.layer].clone())).collect();
+                            put_guides(&mut db_guides, &mut guides, &mut guide_eco, &ng.net, ng.guides, named);
                         }
                         vyges_grt::finish::congestion_verdict(c.grid.total_overflow() > 0, opts.allow_congestion, true, &mut log);
                         continue;
@@ -1770,8 +1779,8 @@ fn run(job: &Value) -> Result<Value, Fail> {
                     vyges_grt::finish::report_route_map(&g.routes, g.jumper_grid.grid.tile_size, vyges_grt::global_route::db_units(&db), opts.verbose, &mut log);
                     // saveGuides replaces the guides of every net it routes; the others keep theirs.
                     for ng in &g.guides {
-                        db_guides.insert(ng.net.clone(), ng.guides.clone());
-                        guides.insert(ng.net.clone(), ng.guides.iter().map(|x| (x.box_.x_min, x.box_.y_min, x.box_.x_max, x.box_.y_max, g.layer_names[&x.layer].clone())).collect());
+                        let named = ng.guides.iter().map(|x| (x.box_.x_min, x.box_.y_min, x.box_.x_max, x.box_.y_max, g.layer_names[&x.layer].clone())).collect();
+                        put_guides(&mut db_guides, &mut guides, &mut guide_eco, &ng.net, ng.guides.clone(), named);
                     }
                     // finishGlobalRouting, after saveGuides: CUGR overflow is always the warning.
                     vyges_grt::finish::congestion_verdict(r.init.cugr.grid.total_overflow() > 0, opts.allow_congestion, true, &mut log);
@@ -1800,8 +1809,8 @@ fn run(job: &Value) -> Result<Value, Fail> {
                 planar_routes = res.planar_routes.clone();
                 snapshot_edges = res.snapshot_edges.clone();
                 for ng in &res.guides {
-                    db_guides.insert(ng.net.clone(), ng.guides.clone());
-                    guides.insert(ng.net.clone(), ng.guides.iter().map(|g| (g.box_.x_min, g.box_.y_min, g.box_.x_max, g.box_.y_max, res.layer_names[&g.layer].clone())).collect());
+                    let named = ng.guides.iter().map(|g| (g.box_.x_min, g.box_.y_min, g.box_.x_max, g.box_.y_max, res.layer_names[&g.layer].clone())).collect();
+                    put_guides(&mut db_guides, &mut guides, &mut guide_eco, &ng.net, ng.guides.clone(), named);
                 }
                 calls.push(json!({ "nets": res.guides.len(), "already_wired": res.already_wired, "total_overflow": res.total_overflow, "congested": res.guide_is_congested, "clock_nets": res.clock_nets }));
                 after = Some((res.after.clone(), res.total_overflow));
@@ -2207,6 +2216,9 @@ fn run(job: &Value) -> Result<Value, Fail> {
                 padding = (step["left"].as_i64().unwrap_or(0) as i32, step["right"].as_i64().unwrap_or(0) as i32);
             }
             "repair_antennas" => {
+                if guide_eco.is_open() {
+                    eco_unmodelled.get_or_insert_with(|| "repair_antennas inside an ECO".into());
+                }
                 // The Tcl resolves `diode_cell` before the router is touched — after GRT-45 only.
                 if after.is_none() && !routed_by_cugr && !from_db {
                     return Err(Fail::Error("[ERROR GRT-0045] Run global_route before repair_antennas.".into()));
@@ -2233,8 +2245,8 @@ fn run(job: &Value) -> Result<Value, Fail> {
                         used_cugr = Some(true);
                     }
                     for ng in repaired {
-                        guides.insert(ng.net.clone(), ng.guides.iter().map(|g| (g.box_.x_min, g.box_.y_min, g.box_.x_max, g.box_.y_max, db_layer_name(&db, g.layer))).collect());
-                        db_guides.insert(ng.net.clone(), ng.guides);
+                        let named = ng.guides.iter().map(|g| (g.box_.x_min, g.box_.y_min, g.box_.x_max, g.box_.y_max, db_layer_name(&db, g.layer))).collect();
+                        put_guides(&mut db_guides, &mut guides, &mut guide_eco, &ng.net, ng.guides, named);
                     }
                     continue;
                 }
@@ -2258,8 +2270,8 @@ fn run(job: &Value) -> Result<Value, Fail> {
                     used_cugr = Some(false);
                 }
                 for ng in repaired {
-                    guides.insert(ng.net.clone(), ng.guides.iter().map(|g| (g.box_.x_min, g.box_.y_min, g.box_.x_max, g.box_.y_max, db_layer_name(&db, g.layer))).collect());
-                    db_guides.insert(ng.net.clone(), ng.guides);
+                    let named = ng.guides.iter().map(|g| (g.box_.x_min, g.box_.y_min, g.box_.x_max, g.box_.y_max, db_layer_name(&db, g.layer))).collect();
+                    put_guides(&mut db_guides, &mut guides, &mut guide_eco, &ng.net, ng.guides, named);
                 }
             }
             "odb" => {
@@ -2276,7 +2288,62 @@ fn run(job: &Value) -> Result<Value, Fail> {
                 };
                 let held_names: BTreeSet<String> = cugr_state.as_ref().map(|(_, cg)| cg.pins.keys().cloned().collect()).unwrap_or_default();
                 let held = |n: &str| held_names.contains(n);
+                if guide_eco.is_open() && !matches!(op, "inst_set_location" | "begin_eco" | "undo_eco") {
+                    eco_unmodelled.get_or_insert_with(|| format!("odb {op} inside an ECO"));
+                }
                 match op {
+                    // `odb::dbDatabase_beginEco $block`: the database journals what follows.
+                    "begin_eco" => {
+                        db.eco_begin().map_err(err)?;
+                        guide_eco.begin();
+                        eco_moves.push(Vec::new());
+                    }
+                    // `odb::dbDatabase_undoEco $block`: the journal replayed backwards
+                    // (`dbJournal::undo`). Each instance moved inside goes back through
+                    // `setOrigin`, which reaches the callbacks as any move does
+                    // (`inDbPostMoveInst` → `instItermsDirty`); each net that lost a guide gets
+                    // it back and fires `inDbNetPostGuideRestore`, which asks the router to
+                    // restore the net from its guides. The callbacks reach the router only inside
+                    // an incremental bracket.
+                    "undo_eco" => {
+                        if let Some(why) = eco_unmodelled.take() {
+                            return Err(Fail::Refused(format!("undoing an ECO that holds {why} is not modelled")));
+                        }
+                        let mut moved = eco_moves.pop().ok_or_else(|| err("undo_eco without begin_eco"))?;
+                        moved.sort();
+                        moved.dedup();
+                        let before: Vec<(String, String, (i32, i32))> = moved.iter().map(|i| (i.clone(), db.inst_get_placement_status(i), (db.inst_get_origin_x(i), db.inst_get_origin_y(i)))).collect();
+                        db.eco_undo().map_err(err)?;
+                        for (inst, status, origin) in &before {
+                            let fired = vyges_grt::callbacks::move_reaches_callbacks(status, *origin, (db.inst_get_origin_x(inst), db.inst_get_origin_y(inst)));
+                            if incremental.is_some() && fired {
+                                let terms: Vec<String> = db.master_mterms(&db.inst_get_master(inst)).map_err(err)?.into_iter().map(|(t, _)| t).collect();
+                                for term in &terms {
+                                    let net = db.iterm_get_net(inst, term);
+                                    mark(&db, &net, &mut incremental, &held);
+                                }
+                            }
+                        }
+                        if let Some((restored, fired)) = guide_eco.undo() {
+                            for (net, old) in restored {
+                                match old {
+                                    Some((g, named)) => {
+                                        db_guides.insert(net.clone(), g);
+                                        guides.insert(net, named);
+                                    }
+                                    None => {
+                                        db_guides.remove(&net);
+                                        guides.remove(&net);
+                                    }
+                                }
+                            }
+                            if let Some(d) = incremental.as_mut() {
+                                for net in &fired {
+                                    d.guide_restored(net, held(net));
+                                }
+                            }
+                        }
+                    }
                     "net_create" => {
                         let net = s("net")?;
                         db.create_net(net).map_err(err)?;
@@ -2310,6 +2377,9 @@ fn run(job: &Value) -> Result<Value, Fail> {
                             }
                         };
                         let (x, y) = (at("x", "dx", db.inst_get_location_x(inst))?, at("y", "dy", db.inst_get_location_y(inst))?);
+                        if let Some(level) = eco_moves.last_mut() {
+                            level.push(inst.to_string());
+                        }
                         let before = (db.inst_get_placement_status(inst), db.inst_get_origin_x(inst), db.inst_get_origin_y(inst));
                         db.inst_set_location(inst, x, y).map_err(err)?;
                         // A move that reaches the callbacks fires `inDbPostMoveInst` →
@@ -2671,6 +2741,21 @@ fn cugr_ignores_fastroute_flags(step: &Value) -> bool {
 /// `GlobalRouter::endIncremental`'s first check: an `-end_incremental` with no `-start_incremental`
 /// before it is the reference's error GRT-1255 (OpenROAD #12417, in the b6cfa691 pin; it crashed
 /// before), not a refusal.
+type NamedGuides = Vec<(i32, i32, i32, i32, String)>;
+type GuideEco = vyges_grt::callbacks::GuideEco<(Vec<vyges_grt::Guide>, NamedGuides)>;
+
+/// `saveGuides` on one net: its guides replaced (`clearGuides`, then `dbGuide::create`), journaled
+/// when an ECO is open (see [`vyges_grt::callbacks::GuideEco`]).
+fn put_guides(db_guides: &mut BTreeMap<String, Vec<vyges_grt::Guide>>, guides: &mut BTreeMap<String, NamedGuides>, eco: &mut GuideEco, net: &str, g: Vec<vyges_grt::Guide>, named: NamedGuides) {
+    if eco.is_open() {
+        let old = db_guides.get(net).map(|d| (d.clone(), guides.get(net).cloned().unwrap_or_default()));
+        let had = db_guides.get(net).is_some_and(|d| !d.is_empty());
+        eco.replaced(net, old.as_ref(), had);
+    }
+    db_guides.insert(net.to_string(), g);
+    guides.insert(net.to_string(), named);
+}
+
 fn end_incremental_bracket(incremental: &mut Option<vyges_grt::callbacks::DirtyNets>) -> Result<vyges_grt::callbacks::DirtyNets, Fail> {
     incremental.take().ok_or_else(|| Fail::Error("[ERROR GRT-1255] global_route -end_incremental requires a prior global_route -start_incremental.".into()))
 }
