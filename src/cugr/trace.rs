@@ -334,6 +334,16 @@ pub fn collect(out: &mut Vec<String>, stage: i32, incremental: bool, nets: &[usi
     out.push(format!("VYGC|collect|{stage}|{}|{}|{}", if incremental { "incr" } else { "add" }, nets.len(), list(nets)));
 }
 
+/// `VYGD|carry|restore|old|<net>|<criticality bits>`: the criticality a net held by the router keeps
+/// through `restoreNetRoute` (OpenROAD #12450), recorded once the route has built a tree — not for an
+/// empty route or one with no tree, which return before the net is rebuilt.
+pub fn carry_restore(net: &str, r: &super::restore::Restore, criticality: f32) -> Option<String> {
+    match r {
+        super::restore::Restore::Fail(why) if why == "empty" || why == "tree" => None,
+        _ => Some(format!("VYGD|carry|restore|old|{net}|{:08x}", criticality.to_bits())),
+    }
+}
+
 /// `restoreNetRoute`'s answer for `net`.
 pub fn restore(net: &str, r: &super::restore::Restore) -> String {
     match r {
@@ -357,3 +367,18 @@ pub fn loaded_pins(net: &str, pins: &[crate::pins::NetPin]) -> String {
     format!("VYGC|ldbpin|{net}|{ps}")
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::super::restore::Restore;
+
+    // Upstream rule (`restoreNetRoute`, OpenROAD #12450): a held net rebuilt from its saved route
+    // keeps its criticality, recorded once a tree was built — a restore that then fails on a pin
+    // still rebuilt the net; an empty route or no tree returned first.
+    #[test]
+    fn the_restore_carry_is_recorded_once_a_tree_is_built() {
+        assert_eq!(super::carry_restore("n", &Restore::Fail("pin 1".into()), 0.5).as_deref(), Some("VYGD|carry|restore|old|n|3f000000"));
+        assert_eq!(super::carry_restore("n", &Restore::Fail("empty".into()), 0.5), None);
+        assert_eq!(super::carry_restore("n", &Restore::Fail("tree".into()), 0.5), None);
+    }
+}

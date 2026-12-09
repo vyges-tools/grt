@@ -739,6 +739,7 @@ pub fn restore_cugr_for_repair(db: &mut Db, opts: &RouteOptions, mut trace: Opti
         };
         let r = ci.cugr.restore_net_route(k, route, &mut commits).map_err(|e| format!("cugr: restoring net {name}: {e:?}"))?;
         if let Some(tr) = trace.as_deref_mut() {
+            tr.extend(super::trace::carry_restore(name, &r, ci.cugr.nets[k].criticality));
             tr.push(super::trace::restore(name, &r));
         }
     }

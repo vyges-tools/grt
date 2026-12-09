@@ -1078,7 +1078,12 @@ fn cugr_jumpers(db: &mut Db, cugr: &mut vyges_grt::cugr::Cugr, cg: &mut vyges_gr
         std::io::Write::write_all(&mut f, lines.as_bytes()).map_err(at(p))?;
     }
     if let Ok(path) = vyges_grt::dbg::cugr_out().ok_or(()) {
-        let lines: String = router.restores.iter().map(|(net, r)| vyges_grt::cugr::trace::restore(net, r) + "\n").collect();
+        let crit = |net: &str| router.index.get(net).map_or(0.0, |&k| router.cugr.nets[k].criticality);
+        let lines: String = router
+            .restores
+            .iter()
+            .map(|(net, r)| vyges_grt::cugr::trace::carry_restore(net, r, crit(net)).map_or_else(String::new, |l| l + "\n") + &vyges_grt::cugr::trace::restore(net, r) + "\n")
+            .collect();
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(at(&path))?;
         std::io::Write::write_all(&mut f, lines.as_bytes()).map_err(err)?;
     }
