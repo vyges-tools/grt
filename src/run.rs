@@ -24,7 +24,7 @@ use crate::layertable::LayerDir;
 use crate::maze_phase::{convert_to_mazeroute_all, init_for_congestion_loop, lv_rounds, LvRound};
 use crate::ndr_cost::NdrLedger;
 use crate::overflow2d::Overflow2DScan;
-use crate::route_l::{newroute_l_all, newroute_z_all, route_l_all, spiral_route_all};
+use crate::route_l::{initial_route_l_all, newroute_l_all, newroute_z_all, spiral_route_all};
 use crate::routes::GridOrigin;
 use crate::GSegment;
 
@@ -88,7 +88,7 @@ pub struct RunInputs<'a> {
 pub enum Stage<'a> {
     /// After R5 (`gen_brk_RSMT(false, …)`).
     R5(&'a BrkSummary),
-    /// After R6 (`routeLAll(true)`) — R7's entry.
+    /// After R6 (`initialRouteLAll`) — R7's entry.
     R6,
     /// After R7 (`gen_brk_RSMT(true, true, true, …)`).
     R7(&'a BrkSummary),
@@ -156,7 +156,6 @@ pub fn fastroute_run(inp: &RunInputs<'_>, state: &mut [NetState], obs: &mut dyn 
     };
     g2d.ndr.set_db_ids(inp.net_db_ids.to_vec());
     for &id in ids {
-        state[id].seglist.clear();
         (state[id].slack, state[id].critical) = inp.slack[id];
     }
     let (rh, rv) = (inp.red_h, inp.red_v);
@@ -190,18 +189,18 @@ pub fn fastroute_run(inp: &RunInputs<'_>, state: &mut [NetState], obs: &mut dyn 
     let no_adj = false;
     // R5
     let timed = crate::dbg::stage("gen_brk_RSMT");
-    let sum = gen_brk_rsmt(BrkFlags { congestion_driven: false, re_route: false, gen_tree: false, no_adj }, ids, &nets_own, state, &mut grid!(), inp.stt, inp.flutes)
+    let sum = gen_brk_rsmt(BrkFlags { congestion_driven: false, re_route: false, no_adj }, ids, &nets_own, state, &mut grid!(), inp.stt, inp.flutes)
         .map_err(|e| format!("R5: {e:?}"))?;
     drop(timed);
     stop_unless!(Stage::R5(&sum), None);
     // R6
-    let timed = crate::dbg::stage("routeLAll");
-    route_l_all(ids, &nets_own, state, &mut grid!());
+    let timed = crate::dbg::stage("initialRouteLAll");
+    initial_route_l_all(ids, &nets_own, state, &mut grid!());
     drop(timed);
     stop_unless!(Stage::R6, None);
     // R7
     let timed = crate::dbg::stage("gen_brk_RSMT (congestion-driven)");
-    let sum = gen_brk_rsmt(BrkFlags { congestion_driven: true, re_route: true, gen_tree: true, no_adj }, ids, &nets_own, state, &mut grid!(), inp.stt, inp.flutes)
+    let sum = gen_brk_rsmt(BrkFlags { congestion_driven: true, re_route: true, no_adj }, ids, &nets_own, state, &mut grid!(), inp.stt, inp.flutes)
         .map_err(|e| format!("R7: {e:?}"))?;
     drop(timed);
     stop_unless!(Stage::R7(&sum), None);

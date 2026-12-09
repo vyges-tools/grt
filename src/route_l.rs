@@ -1,34 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Stage R6 — `routeLAll(true)`: estimate every segment, then L-route every diagonal one.
+//! Stage R6 — `initialRouteLAll`: estimate every tree edge, then L-route every diagonal one.
 //!
 //! The rules are [`estimate_one_seg`] (both candidate Ls at half weight), [`choose_l_shape`] (the
 //! cheaper L, a tie to x-first) and [`commit_l_shape`] (winner to full, loser to zero). This module
 //! is the call sequence over them, with every update charged through the NDR-aware cost.
 //!
-//! ⚠️ `routeLAll` is called ONCE, with `firstTime = true`; its `false` branch (rip-up + `routeSegL`)
-//! has no caller in `run()` and is not transcribed.
+//! OpenROAD #12172 (b6cfa691 pin): the stage reads the trees R5 copied (it was `routeLAll(true)`
+//! over the segment list, the same edges in the same order and orientation), and marks every
+//! positive-length edge an L route.
 
-use crate::brk_rsmt::{newroute_l, BrkGrid, NetState, RouteKind, RoutedSegment, RsmtNet};
+use crate::brk_rsmt::{edge_segment, newroute_l, BrkGrid, NetState, RouteKind, RsmtNet};
+use crate::rsmt::Segment;
 use crate::lroute::EdgeRoute;
 use crate::ripup_route::{new_ripup_congested_l, new_ripup_net};
 use crate::zroute::{newroute_z, newroute_z_edge};
 use crate::spiral::{propagate_alias_status, register_edges, reset_and_alias, spiral_route, traversal_order, WALK_RESET};
 use crate::estimate::{capacity_lower_bound, choose_l_shape, commit_l_shape, congestion_cost, estimate_one_seg, needs_l_route, Usage2d, LShape};
 
-/// `routeSegLFirstTime` — price both Ls against the half-and-half estimate, then commit the cheaper.
+/// `routeEdgeLFirstTime` — price both Ls against the half-and-half estimate, then commit the
+/// cheaper; returns the bend (`route.xFirst`).
 ///
 /// ⚠️ The price is the same congestion sum the later L passes use — `est + red` above the lower
-/// bound — over column `x1` + row `y2` (y-first) against column `x2` + row `y1` (x-first). The
-/// segment's bend is recorded on it (`xFirst`).
-pub fn route_seg_l_first_time<G: Usage2d + ?Sized>(
+/// bound — over column `x1` + row `y2` (y-first) against column `x2` + row `y1` (x-first).
+pub fn route_edge_l_first_time<G: Usage2d + ?Sized>(
     grid: &mut G,
-    seg: &mut RoutedSegment,
+    s: &Segment,
     v_lb: f32,
     h_lb: f32,
     red_v: &dyn Fn(usize, usize) -> u16,
     red_h: &dyn Fn(usize, usize) -> u16,
-) {
-    let s = seg.seg;
+) -> bool {
     let (ymin, ymax) = (s.y1.min(s.y2), s.y1.max(s.y2));
     let (mut cost_l1, mut cost_l2) = (0.0, 0.0);
     for i in ymin..ymax {
@@ -40,30 +41,40 @@ pub fn route_seg_l_first_time<G: Usage2d + ?Sized>(
         cost_l2 += congestion_cost(grid.est_red_h(i as usize, s.y1 as usize, red_h(i as usize, s.y1 as usize)), 0, h_lb);
     }
     let shape = choose_l_shape(cost_l1, cost_l2);
-    commit_l_shape(grid, &s, shape);
-    seg.x_first = shape == LShape::XFirst;
+    commit_l_shape(grid, s, shape);
+    shape == LShape::XFirst
 }
 
-/// `routeLAll(true)` — the call sequence, and nothing else.
+/// `initialRouteLAll` — the call sequence, and nothing else.
 ///
-/// ⛔ Two passes over every net, in `net_ids` order: ALL segments are estimated before ANY is
-/// L-routed. Straight segments are estimated and not routed; their `xFirst` stays as it was.
-pub fn route_l_all(net_ids: &[usize], nets: &[RsmtNet<'_>], state: &mut [NetState], grid: &mut BrkGrid<'_>) {
+/// ⛔ Two passes over every net, in `net_ids` order: ALL positive-length edges are estimated before
+/// ANY is L-routed. Straight edges are estimated and not routed (their `xFirst` stays false); every
+/// positive-length edge becomes an `LRoute`.
+pub fn initial_route_l_all(net_ids: &[usize], nets: &[RsmtNet<'_>], state: &mut [NetState], grid: &mut BrkGrid<'_>) {
     for &id in net_ids {
         let nn = nets[id].ndr_net(id);
         let mut g = grid.g.for_net(&nn);
-        for s in &state[id].seglist {
-            estimate_one_seg(&mut g, &s.seg);
+        let tree = state[id].tree.as_ref().expect("R5 copied every net's tree");
+        for (k, e) in tree.edges.iter().enumerate() {
+            if e.len > 0 {
+                estimate_one_seg(&mut g, &edge_segment(tree, k, nets[id].edge_cost));
+            }
         }
     }
     let (v_lb, h_lb) = (capacity_lower_bound(grid.v_capacity), capacity_lower_bound(grid.h_capacity));
     for &id in net_ids {
         let nn = nets[id].ndr_net(id);
         let mut g = grid.g.for_net(&nn);
-        for s in state[id].seglist.iter_mut() {
-            if needs_l_route(&s.seg) {
-                route_seg_l_first_time(&mut g, s, v_lb, h_lb, grid.red_v, grid.red_h);
+        let tree = state[id].tree.as_mut().expect("R5 copied every net's tree");
+        for k in 0..tree.edges.len() {
+            if tree.edges[k].len == 0 {
+                continue;
             }
+            let s = edge_segment(tree, k, nets[id].edge_cost);
+            if needs_l_route(&s) {
+                tree.routes[k].x_first = route_edge_l_first_time(&mut g, &s, v_lb, h_lb, grid.red_v, grid.red_h);
+            }
+            tree.routes[k].kind = RouteKind::LRoute;
         }
     }
 }

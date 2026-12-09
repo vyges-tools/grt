@@ -437,10 +437,10 @@ fn an_l_route_turns_away_from_where_the_net_would_miss_tracks() {
     let red = |_: usize, _: usize| 0u16;
     let route = |g: &mut Graph2d, net: &NdrCostNet| {
         let before = g.clone();
-        let mut seg = RoutedSegment { seg: vyges_grt::rsmt::Segment { x1: 0, y1: 0, x2: 2, y2: 2, edge_cost: net.edge_cost }, x_first: false };
-        route_seg_l_first_time(&mut g.for_net(net), &mut seg, 0.0, 0.0, &red, &red);
+        let seg = vyges_grt::rsmt::Segment { x1: 0, y1: 0, x2: 2, y2: 2, edge_cost: net.edge_cost };
+        let x_first = route_edge_l_first_time(&mut g.for_net(net), &seg, 0.0, 0.0, &red, &red);
         *g = before;
-        seg.x_first
+        x_first
     };
     assert!(route(&mut g, &ndr(1, 1)), "a regular net keeps the tie bend");
     assert!(!route(&mut g, &NdrCostNet { layer_edge_cost: Some(vec![3, 3]), ..ndr(1, 3) }), "the NDR net goes y first");

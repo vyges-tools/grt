@@ -461,6 +461,17 @@ fn call_entry(c: &Value, xg: usize, yg: usize) -> (EstimateGrid, Vec<u16>, Vec<u
     (est, red_h, red_v, caps)
 }
 
+/// The positive-length edges of `tree`, n1 to n2, in edge order — what the reference's segment
+/// list held before OpenROAD #12172.
+fn tree_segments(tree: &StTree, cost: i8) -> Vec<Segment> {
+    (0..tree.edges.len()).filter(|&k| tree.edges[k].len > 0).map(|k| edge_segment(tree, k, cost)).collect()
+}
+
+/// Each positive-length edge's segment and L bend (`route.xFirst`), in edge order.
+fn tree_bends(tree: &StTree, cost: i8) -> Vec<(Segment, bool)> {
+    (0..tree.edges.len()).filter(|&k| tree.edges[k].len > 0).map(|k| (edge_segment(tree, k, cost), tree.routes[k].x_first)).collect()
+}
+
 /// One `gen_brk_RSMT` call's result against its capture: every net's builder, tree, copy and segment
 /// list, its L routes and — on a small grid — the exit usage.
 #[allow(clippy::too_many_arguments)]
@@ -516,7 +527,14 @@ fn check_call(at: &str, c: &Value, cn: &CallNets, flags: BrkFlags, sum: &BrkSumm
         }
         let cost = int(&n["cost"]) as i8;
         let rs: Vec<Segment> = arr(&n["rs"]).iter().map(|s| seg(s, cost)).collect();
-        assert_eq!(state[id].seglist.iter().map(|s| s.seg).collect::<Vec<_>>(), rs, "{at}: the segment list");
+        // OpenROAD #12172 (b6cfa691 pin) dropped the segment list for the tree's edges. The
+        // capture is the OLD reference's list, which R7 APPENDED to: its tail is this call's
+        // segments, and they are the copied tree's positive-length edges, n1 to n2, in edge order.
+        let ours = tree_segments(state[id].tree.as_ref().expect("every call copies its tree"), cost);
+        if !flags.re_route {
+            assert_eq!(ours.len(), rs.len(), "{at}: R5's list is its tree's edges");
+        }
+        assert_eq!(ours[..], rs[rs.len() - ours.len()..], "{at}: the tree edges are the segment list");
         if let Some(rr) = n.get("rr") {
             let want: Vec<TreeRoute> = arr(rr).iter().map(|e| TreeRoute {
                 kind: match int(&e[0]) { 0 => RouteKind::NoRoute, 1 => RouteKind::LRoute, t => panic!("{at}: route type {t}") },
@@ -549,8 +567,8 @@ fn check_call(at: &str, c: &Value, cn: &CallNets, flags: BrkFlags, sum: &BrkSumm
     }
 }
 
-const R5_FLAGS: BrkFlags = BrkFlags { congestion_driven: false, re_route: false, gen_tree: false, no_adj: false };
-const R7_FLAGS: BrkFlags = BrkFlags { congestion_driven: true, re_route: true, gen_tree: true, no_adj: false };
+const R5_FLAGS: BrkFlags = BrkFlags { congestion_driven: false, re_route: false, no_adj: false };
+const R7_FLAGS: BrkFlags = BrkFlags { congestion_driven: true, re_route: true, no_adj: false };
 
 fn replay_run(r: &Value, bounds: Option<&Value>, seen: &mut Seen) {
     let who = r["design"].as_str().expect("design");
@@ -564,8 +582,9 @@ fn replay_run(r: &Value, bounds: Option<&Value>, seen: &mut Seen) {
         let (c5, c7) = (&pair[0], &pair[1]);
         for (c, want) in [(c5, R5_FLAGS), (c7, R7_FLAGS)] {
             let f = arr(&c["flags"]);
-            let flags = BrkFlags { congestion_driven: int(&f[0]) == 1, re_route: int(&f[1]) == 1, gen_tree: int(&f[2]) == 1, no_adj: int(&f[4]) == 1 };
-            assert_eq!((flags, int(&f[3])), (want, 0), "{who}: run()'s two gen_brk_RSMT calls");
+            // The old reference's genTree (f[2]) was R7's re-route flag; newType (f[3]) was 0.
+            let flags = BrkFlags { congestion_driven: int(&f[0]) == 1, re_route: int(&f[1]) == 1, no_adj: int(&f[4]) == 1 };
+            assert_eq!((flags, int(&f[2]) == 1, int(&f[3])), (want, want.re_route, 0), "{who}: run()'s two gen_brk_RSMT calls");
         }
         let (xg, yg) = (int(&c5["xg"]) as usize, int(&c5["yg"]) as usize);
         // A fresh router per global_route: the reference rebuilds its nets each call.
@@ -583,13 +602,17 @@ fn replay_run(r: &Value, bounds: Option<&Value>, seen: &mut Seen) {
                 for n in arr(&c["nets"]) {
                     let id = int(&n["id"]) as usize;
                     let cost = int(&n["cost"]) as i8;
-                    state[id].seglist = if flags.re_route {
-                        let rl: Vec<RoutedSegment> = arr(&n["rl"]).iter().map(|s| RoutedSegment { seg: seg(s, cost), x_first: int(&s[4]) == 1 }).collect();
-                        assert_eq!(state[id].seglist.iter().map(|s| s.seg).collect::<Vec<_>>(), rl.iter().map(|s| s.seg).collect::<Vec<_>>(), "{at}: net {id}: R7's incoming segments are not R5's");
-                        rl
-                    } else {
-                        Vec::new()
-                    };
+                    if flags.re_route {
+                        // R6's bends, as captured, onto the tree R5 copied: its positive-length
+                        // edges are the captured segments, in order, and each becomes an L route.
+                        let rl: Vec<(Segment, bool)> = arr(&n["rl"]).iter().map(|s| (seg(s, cost), int(&s[4]) == 1)).collect();
+                        let tree = state[id].tree.as_mut().expect("R5 copied the tree");
+                        assert_eq!(tree_segments(tree, cost), rl.iter().map(|s| s.0).collect::<Vec<_>>(), "{at}: net {id}: R7's incoming edges are not R5's");
+                        let ks: Vec<usize> = (0..tree.edges.len()).filter(|&k| tree.edges[k].len > 0).collect();
+                        for (k, (_, x_first)) in ks.into_iter().zip(rl) {
+                            tree.routes[k] = TreeRoute { kind: RouteKind::LRoute, x_first, ..TreeRoute::default() };
+                        }
+                    }
                 }
                 let mut g2d = Graph2d::new(xg, yg, 1);
                 g2d.est = est;
@@ -767,8 +790,10 @@ impl RunObserver for ChainCheck<'_, '_> {
                 for n in arr(&self.c7["nets"]) {
                     let id = int(&n["id"]) as usize;
                     let cost = int(&n["cost"]) as i8;
-                    let rl: Vec<RoutedSegment> = arr(&n["rl"]).iter().map(|s| RoutedSegment { seg: seg(s, cost), x_first: int(&s[4]) == 1 }).collect();
-                    assert_eq!(state[id].seglist, rl, "{at}: net {id}: R6's bends (xFirst)");
+                    let rl: Vec<(Segment, bool)> = arr(&n["rl"]).iter().map(|s| (seg(s, cost), int(&s[4]) == 1)).collect();
+                    let tree = state[id].tree.as_ref().expect("R5 copied the tree");
+                    assert_eq!(tree_bends(tree, cost), rl, "{at}: net {id}: R6's bends (xFirst) on the tree's edges");
+                    assert!(tree.edges.iter().zip(&tree.routes).all(|(e, r)| (e.len > 0) == (r.kind == RouteKind::LRoute)), "{at}: net {id}: R6 marks every positive-length edge an L route");
                     self.seen.r6_segs += rl.len();
                 }
                 self.seen.r6_checked += 1;
@@ -1099,8 +1124,8 @@ fn net_congestion_is_at_or_over_capacity() {
     let caps = grid_caps(4, 4, 3);
     let grid = BrkGrid { g: &mut g2d, red_h: &no_red, red_v: &no_red, caps: &caps, h_capacity: 3, v_capacity: 3, via_cost: 0.0 };
     let (x, y) = ([0, 2], [0, 2]);
-    let seg = RoutedSegment { seg: Segment { x1: 0, y1: 0, x2: 2, y2: 2, edge_cost: 1 }, x_first: true };
-    assert!(net_congestion(&net(&x, &y), &[seg], &grid), "usage 3 on capacity 3 is congested");
+    let tree = one_edge_tree(&x, &y, true);
+    assert!(net_congestion(&net(&x, &y), &tree, &grid), "usage 3 on capacity 3 is congested");
 }
 
 #[test]
@@ -1110,9 +1135,83 @@ fn net_congestion_walks_the_bend_taken() {
     let caps = grid_caps(4, 4, 3);
     let grid = BrkGrid { g: &mut g2d, red_h: &no_red, red_v: &no_red, caps: &caps, h_capacity: 3, v_capacity: 3, via_cost: 0.0 };
     let (x, y) = ([0, 2], [0, 2]);
-    let s = Segment { x1: 0, y1: 0, x2: 2, y2: 2, edge_cost: 1 };
-    assert!(!net_congestion(&net(&x, &y), &[RoutedSegment { seg: s, x_first: true }], &grid));
-    assert!(net_congestion(&net(&x, &y), &[RoutedSegment { seg: s, x_first: false }], &grid));
+    assert!(!net_congestion(&net(&x, &y), &one_edge_tree(&x, &y, true), &grid));
+    assert!(net_congestion(&net(&x, &y), &one_edge_tree(&x, &y, false), &grid));
+}
+
+/// The copied two-pin tree (0,0)–(2,2), its one edge routed as an L with the given bend.
+fn one_edge_tree(x: &[i32], y: &[i32], x_first: bool) -> StTree {
+    let rsmt = RsmtTree { deg: 2, length: 4, branch: vec![Branch { x: x[0], y: y[0], n: 1 }, Branch { x: x[1], y: y[1], n: 1 }] };
+    let mut t = copy_st_tree(&rsmt, &net(x, y)).expect("copy");
+    t.routes[0] = TreeRoute { kind: RouteKind::LRoute, x_first, ..TreeRoute::default() };
+    t
+}
+
+// Upstream rules (`copyStTree`, `initialRouteLAll`, `gen_brk_RSMT`; OpenROAD #12172 in the
+// b6cfa691 pin, which replaced the segment list by the tree): the tree's edges keep the old list's
+// order (branch order) and orientation (n1 is the branch's own node when it lies left of its
+// parent, else the parent — so a vertical edge runs parent to node); R6 marks every
+// positive-length edge an L route, routes only the diagonal ones (a straight edge keeps xFirst
+// false); and R7's rip-up (`newRipup` per edge) takes back exactly what R6 charged.
+#[test]
+fn the_tree_edges_are_the_old_segment_list_and_r7_rips_up_what_r6_charged() {
+    let (x, y) = ([0, 3, 3, 1], [0, 0, 2, 4]);
+    // The Steiner-tree engine's tree (alpha > 0: taken as given, no flute, no edge shifting).
+    // Root 4 at (3, 0): pin 0 west of it, pin 1 on it (degenerate), pin 2 above it (vertical),
+    // pin 3 up and left of pin 2 (diagonal, from 3 to 2).
+    let nets = [RsmtNet { alpha: 0.5, ..net(&x, &y) }];
+    let given = RsmtTree {
+        deg: 4,
+        length: 9,
+        branch: vec![
+            Branch { x: 0, y: 0, n: 4 },
+            Branch { x: 3, y: 0, n: 4 },
+            Branch { x: 3, y: 2, n: 4 },
+            Branch { x: 1, y: 4, n: 2 },
+            Branch { x: 3, y: 0, n: 4 },
+        ],
+    };
+    let stt = |_: usize| given.clone();
+    let fake = |_: &[i32], _: &[i32], _: &[usize], _: i32| -> RsmtTree { unreachable!("alpha > 0") };
+    let mut g2d = Graph2d::new(6, 6, 1);
+    let caps = grid_caps(6, 6, 4);
+    let mut state = vec![NetState::default()];
+    let r5 = BrkFlags { congestion_driven: false, re_route: false, no_adj: true };
+    let mut grid = BrkGrid { g: &mut g2d, red_h: &no_red, red_v: &no_red, caps: &caps, h_capacity: 4, v_capacity: 4, via_cost: 0.0 };
+    let sum = gen_brk_rsmt(r5, &[0], &nets, &mut state, &mut grid, &stt, &fake).expect("R5");
+    let tree = state[0].tree.as_ref().expect("R5 copies its tree");
+    let segs = tree_segments(tree, 1);
+    // The old list, from the same branches: x-ordered, a vertical one swapped (parent first).
+    let old = segments_from_tree(&sum.nets[0].tree.branch, 1);
+    assert_eq!(segs, old.segments, "the tree's edges are the old segment list");
+    assert!(segs.iter().all(|g| g.x1 <= g.x2) && segs.iter().any(|g| g.x1 == g.x2), "x-ordered, with a vertical edge to witness the swap");
+    assert!(tree.edges.iter().any(|e| e.len == 0), "a degenerate edge, left out of the list");
+    assert_eq!((sum.wirelength, sum.total_num_seg), (old.wirelength, segs.len()));
+    let empty = grid.g.est.clone();
+    initial_route_l_all(&[0], &nets, &mut state, &mut grid);
+    let tree = state[0].tree.as_ref().expect("tree");
+    // A degenerate edge stays unrouted; a straight one is an L that keeps xFirst false; a
+    // diagonal one on this near-empty grid ties to x first.
+    for (k, e) in tree.edges.iter().enumerate() {
+        let g = edge_segment(tree, k, 1);
+        let want = if e.len == 0 { (RouteKind::NoRoute, false) } else { (RouteKind::LRoute, g.x1 != g.x2 && g.y1 != g.y2) };
+        assert_eq!((tree.routes[k].kind, tree.routes[k].x_first), want, "edge {k}");
+    }
+    assert!(segs.iter().any(|g| g.x1 != g.x2 && g.y1 != g.y2), "a diagonal edge to route");
+    assert_ne!(grid.g.est, empty, "R6 charged the edges");
+    let r7 = BrkFlags { congestion_driven: true, re_route: true, no_adj: true };
+    // R7 rips the old tree up before it builds the new one: with the new tree's own charge taken
+    // back off again, the grid is empty.
+    gen_brk_rsmt(r7, &[0], &nets, &mut state, &mut grid, &stt, &fake).expect("R7");
+    let nn = nets[0].ndr_net(0);
+    let tree = state[0].tree.clone().expect("tree");
+    for k in 0..tree.edges.len() {
+        if tree.edges[k].len > 0 {
+            let e = edge_segment(&tree, k, 1);
+            vyges_grt::ripup_route::new_ripup(&mut grid.g.for_net(&nn), (e.x1, e.y1), (e.x2, e.y2), &tree.routes[k].shape(), 1);
+        }
+    }
+    assert_eq!(grid.g.est, empty, "R7's rip-up took back exactly R6's charge");
 }
 
 /// A net whose old route is congested is rebuilt by `fluteCongest`, from the pins R5 sorted.
@@ -1130,8 +1229,8 @@ fn a_congested_net_takes_the_congestion_flute() {
         branch: [4, 4, 5, 5].iter().enumerate().map(|(i, &n)| Branch { x: xs[i], y: ys[i], n })
             .chain([Branch { x: xs[1], y: ys[1], n: 5 }, Branch { x: xs[2], y: ys[2], n: 5 }]).collect(),
     };
-    let r5 = BrkFlags { congestion_driven: false, re_route: false, gen_tree: false, no_adj: false };
-    let r7 = BrkFlags { congestion_driven: true, re_route: true, gen_tree: true, no_adj: false };
+    let r5 = BrkFlags { congestion_driven: false, re_route: false, no_adj: false };
+    let r7 = BrkFlags { congestion_driven: true, re_route: true, no_adj: false };
     let no_stt = |_: usize| -> RsmtTree { unreachable!("alpha 0") };
     {
         let mut grid = BrkGrid { g: &mut g2d, red_h: &no_red, red_v: &no_red, caps: &caps, h_capacity: 1, v_capacity: 1, via_cost: 0.0 };
@@ -1139,7 +1238,7 @@ fn a_congested_net_takes_the_congestion_flute() {
     }
     // Another net's usage fills the first segment's path — y-first, the bend an unrouted segment
     // carries — so it is congested once this net is ripped up.
-    let first = state[0].seglist[0].seg;
+    let first = edge_segment(state[0].tree.as_ref().expect("R5 copied the tree"), 0, 1);
     g2d.est.update_v(first.x1, first.y1.min(first.y2), first.y1.max(first.y2), 5.0);
     g2d.est.update_h(first.x1, first.x2, first.y2, 5.0);
     let mut grid = BrkGrid { g: &mut g2d, red_h: &no_red, red_v: &no_red, caps: &caps, h_capacity: 1, v_capacity: 1, via_cost: 0.0 };

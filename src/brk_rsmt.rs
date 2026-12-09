@@ -17,14 +17,14 @@
 //! Stages are in the reference's order and carry its names: [`flute_congest`], [`net_congestion`],
 //! [`htree_suite`], [`coeff_adj`], [`flute_normal`], [`copy_st_tree`], [`gen_brk_rsmt`]; then the
 //! helpers from elsewhere in the reference: [`edge_shift`], [`edge_shift_new`] (utility.cpp),
-//! [`ripup_seg_l`] (RipUp.cpp), [`newroute_l`] (route.cpp).
+//! [`newroute_l`] (route.cpp). The R7 rip-up is `newRipup` (RipUp.cpp) per tree edge.
 
 use crate::estimate::{capacity_lower_bound, Usage2d, EstimateGrid, LShape};
 use crate::graph2d::Graph2d;
 use crate::ndr_cost::NdrCostNet;
 use crate::lroute::{route_edge, EdgeRoute, TreeEdge, TreeNode};
 use crate::ripup_route::{new_ripup, RoutedShape};
-use crate::rsmt::{segments_from_tree, Branch, Segment, COEFF_V_DEFAULT, COEFF_V_NO_ADJUSTMENTS, ROUTER_FLUTE_ACCURACY};
+use crate::rsmt::{Branch, Segment, COEFF_V_DEFAULT, COEFF_V_NO_ADJUSTMENTS, ROUTER_FLUTE_ACCURACY};
 
 /// The reference's `BIG_INT`.
 const BIG_INT: i32 = 1e9 as i32;
@@ -51,14 +51,6 @@ pub struct SortedPins {
     pub xs: Vec<i32>,
     pub ys: Vec<i32>,
     pub s: Vec<usize>,
-}
-
-/// A segment in the router's list, with the bend its L-route took.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RoutedSegment {
-    pub seg: Segment,
-    /// The reference's `Segment::xFirst`.
-    pub x_first: bool,
 }
 
 /// One layer of the router's 3D capacities, indexed `[y][x]` like `h_edges_3D_[l][y][x]`.
@@ -130,12 +122,12 @@ pub struct BrkGrid<'a> {
     pub via_cost: f64,
 }
 
-/// The reference's `gen_brk_RSMT` flags, minus `newType` (false at both call sites).
+/// The reference's `gen_brk_RSMT` flags. `genTree` and `newType` are gone since OpenROAD #12172
+/// (b6cfa691 pin): every call copies its tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrkFlags {
     pub congestion_driven: bool,
     pub re_route: bool,
-    pub gen_tree: bool,
     pub no_adj: bool,
 }
 
@@ -225,9 +217,6 @@ pub struct StTree {
 /// Per-net router state that outlives one call.
 #[derive(Debug, Clone)]
 pub struct NetState {
-    /// `seglist_[net]`. ⛔ **R7 appends to it without clearing**: the old segments are ripped up
-    /// (their usage removed) but stay in the list, and the new tree's segments follow them.
-    pub seglist: Vec<RoutedSegment>,
     pub sorted: Option<SortedPins>,
     pub tree: Option<StTree>,
     /// `FrNet::slack_` — ⛔ MUTATED by the maze phase: the congestion ordering stamps de-prioritised
@@ -262,7 +251,6 @@ pub struct NetState {
 impl Default for NetState {
     fn default() -> Self {
         NetState {
-            seglist: Vec::new(),
             sorted: None,
             tree: None,
             slack: crate::ripup::SLACK_SENTINEL,
@@ -301,7 +289,7 @@ pub struct NetRecord {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BrkSummary {
     pub wirelength: i64,
-    pub wirelength1: i64,
+    /// The tree edges of positive length (`Number of segments`).
     pub total_num_seg: usize,
     pub num_shift: i32,
     pub nets: Vec<NetRecord>,
@@ -434,17 +422,22 @@ pub fn flute_congest(
     t
 }
 
-/// `netCongestion` — whether any edge under the net's CURRENT segments is at or over the net's
+/// `netCongestion` — whether any edge under the net's CURRENT tree edges is at or over the net's
 /// capacity.
 ///
-/// ⚠️ Called after the rip-up, so the net's own usage is already gone; it walks each segment's
-/// L the way it was routed (`xFirst`). The first full edge ends the search.
-pub fn net_congestion(net: &RsmtNet<'_>, seglist: &[RoutedSegment], grid: &BrkGrid<'_>) -> bool {
+/// ⚠️ Called after the rip-up, so the net's own usage is already gone; it walks each positive-length
+/// edge's L the way it was routed (`route.xFirst`), endpoints as the tree holds them (n1 left of
+/// n2, see [`copy_st_tree`]). The first full edge ends the search. Since OpenROAD #12172 (b6cfa691
+/// pin) it reads the tree; before, the segment list R5 built from the same branches.
+pub fn net_congestion(net: &RsmtNet<'_>, tree: &StTree, grid: &BrkGrid<'_>) -> bool {
     let cap = |x: i32, y: i32, h: bool| grid.caps.edge_capacity(net.min_layer, net.max_layer, x, y, h);
-    for rs in seglist {
-        let s = rs.seg;
+    for (k, e) in tree.edges.iter().enumerate() {
+        if e.len == 0 {
+            continue;
+        }
+        let s = edge_segment(tree, k, net.edge_cost);
         let (ymin, ymax) = (s.y1.min(s.y2), s.y1.max(s.y2));
-        if rs.x_first {
+        if tree.routes[k].x_first {
             for i in s.x1..s.x2 {
                 if grid.g.est.h(i as usize, s.y1 as usize) >= cap(i, s.y1, true) as f64 {
                     return true;
@@ -469,6 +462,14 @@ pub fn net_congestion(net: &RsmtNet<'_>, seglist: &[RoutedSegment], grid: &BrkGr
         }
     }
     false
+}
+
+/// Tree edge `k` as a segment from its `n1` to its `n2` node at `edge_cost` (our helper: the
+/// reference reads the two nodes in place).
+pub fn edge_segment(tree: &StTree, k: usize, edge_cost: i8) -> Segment {
+    let e = tree.edges[k];
+    let (a, b) = (tree.nodes[e.n1], tree.nodes[e.n2]);
+    Segment { x1: a.x as i32, y1: a.y as i32, x2: b.x as i32, y2: b.y as i32, edge_cost }
 }
 
 /// The pins' bounding box as the reference scans it: the maxima start at 0, the minima at
@@ -691,8 +692,9 @@ pub fn pin_idx_from_position(net: &RsmtNet<'_>, x: i32, y: i32, count: i32) -> i
 
 /// `gen_brk_RSMT` — the call sequence, and nothing else. Nets are visited in `net_ids` order.
 ///
-/// Per net: rip up its old segments (R7), build its tree, copy it (R7), append its segments,
-/// re-route its tree edges (R7).
+/// Per net: rip up its old tree's positive-length edges (R7), build its tree, copy it, count its
+/// edges, re-route its tree edges (R7). OpenROAD #12172 (b6cfa691 pin): the copy is made at R5 too,
+/// and the rip-up is `newRipup` per tree edge; the old segment list held the same edges.
 #[allow(clippy::too_many_arguments)]
 pub fn gen_brk_rsmt(
     flags: BrkFlags,
@@ -708,19 +710,19 @@ pub fn gen_brk_rsmt(
         let net = &nets[id];
         let nn = net.ndr_net(id);
         if flags.re_route {
-            ripup_net_segments(&state[id].seglist, &mut grid.g.for_net(&nn));
+            let tree = state[id].tree.as_ref().expect("R5 copied the tree R7 rips up");
+            ripup_tree_edges(tree, net.edge_cost, &mut grid.g.for_net(&nn));
         }
         let mut rec = build_tree(flags, id, net, &mut state[id], grid, stt_tree, flutes);
-        if flags.gen_tree {
-            let copied = copy_st_tree(&rec.tree, net)?;
-            rec.copied = Some(copied.clone());
-            state[id].tree = Some(copied);
+        let copied = copy_st_tree(&rec.tree, net)?;
+        rec.copied = Some(copied.clone());
+        for e in &copied.edges {
+            sum.wirelength += e.len as i64;
+            if e.len > 0 {
+                sum.total_num_seg += 1;
+            }
         }
-        if flags.congestion_driven {
-            sum.wirelength1 += state[id].tree.as_ref().map_or(0, |t| t.edges.iter().map(|e| e.len as i64).sum());
-        }
-        sum.wirelength += append_segments(&rec.tree, net.edge_cost, &mut state[id].seglist);
-        sum.total_num_seg += state[id].seglist.len();
+        state[id].tree = Some(copied);
         if flags.re_route {
             let tree = state[id].tree.as_mut().expect("R7 copies the tree before re-routing it");
             newroute_l(tree, &nn, grid, false, true);
@@ -731,10 +733,13 @@ pub fn gen_brk_rsmt(
     Ok(sum)
 }
 
-/// The rip-up loop: `ripupSegL` over every segment in the net's list.
-fn ripup_net_segments<G: Usage2d + ?Sized>(seglist: &[RoutedSegment], est: &mut G) {
-    for s in seglist {
-        ripup_seg_l(est, s);
+/// The rip-up loop: `newRipup` over every positive-length edge of the net's tree, in edge order.
+fn ripup_tree_edges<G: Usage2d + ?Sized>(tree: &StTree, edge_cost: i8, est: &mut G) {
+    for (k, e) in tree.edges.iter().enumerate() {
+        if e.len > 0 {
+            let s = edge_segment(tree, k, edge_cost);
+            crate::ripup_route::new_ripup(est, (s.x1, s.y1), (s.x2, s.y2), &tree.routes[k].shape(), edge_cost);
+        }
     }
 }
 
@@ -761,7 +766,7 @@ fn build_tree(
     let mut coeff_v = COEFF_V_DEFAULT;
     if flags.congestion_driven {
         coeff_v = if flags.no_adj { COEFF_V_NO_ADJUSTMENTS } else { coeff_adj(net, grid) };
-        let cong = net_congestion(net, &st.seglist, grid);
+        let cong = net_congestion(net, st.tree.as_ref().expect("R5 copied the tree"), grid);
         rec.congested = Some(cong);
         let mut t = if cong {
             rec.kind = TreeKind::Congest;
@@ -796,15 +801,6 @@ fn build_tree(
     }
     rec.coeff_v = Some(coeff_v);
     rec
-}
-
-/// The segment-append loop: one x-ordered segment per non-degenerate branch, APPENDED to the
-/// list. Returns the branches' total Manhattan length.
-fn append_segments(t: &RsmtTree, edge_cost: i8, seglist: &mut Vec<RoutedSegment>) -> i64 {
-    let ns = segments_from_tree(&t.branch, edge_cost);
-    // ⚠️ A new segment's bend is unset (`xFirst` false) until the next L-routing pass sets it.
-    seglist.extend(ns.segments.into_iter().map(|seg| RoutedSegment { seg, x_first: false }));
-    ns.wirelength
 }
 
 /// `edgeShift` — slide horizontal and vertical Steiner-to-Steiner edges to the row or column of
@@ -1050,20 +1046,6 @@ pub fn edge_shift_new(t: &mut RsmtTree, num_pins: usize, est: &EstimateGrid) -> 
         }
     }
     num_shift
-}
-
-/// `ripupSegL` — take a segment's L-route usage back off the grid, the way it bent.
-pub fn ripup_seg_l<G: Usage2d + ?Sized>(est: &mut G, s: &RoutedSegment) {
-    let g = s.seg;
-    let cost = -(g.edge_cost as f64);
-    let (ymin, ymax) = (g.y1.min(g.y2), g.y1.max(g.y2));
-    if s.x_first {
-        est.update_h(g.x1, g.x2, g.y1, cost);
-        est.update_v(g.x2, ymin, ymax, cost);
-    } else {
-        est.update_v(g.x1, ymin, ymax, cost);
-        est.update_h(g.x1, g.x2, g.y2, cost);
-    }
 }
 
 /// `newrouteL(net, ripuptype, viaGuided)` — route every tree edge as an L, first ripping up its
