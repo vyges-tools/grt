@@ -96,6 +96,8 @@ fn replay(g: &Value) -> usize {
                 layer_cost: cost.iter().map(|p| int(&p[0]) as i8).collect(),
                 slack: n["slack"].as_f64().expect("slack") as f32,
                 res_aware: int(&n["resaware"]) == 1,
+                // The captures predate the unconstrained-clock rule (#12465); none is a clock.
+                is_clock: n.get("clock").is_some_and(|v| int(v) == 1),
                 effective_resistance_aware: int(&n["effra"]) == 1,
                 wire: cost.iter().map(|p| p[1].as_f64().expect("w") as f32).collect(),
                 down: cost.iter().map(|p| price(&p[2])).collect(),

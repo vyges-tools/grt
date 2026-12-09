@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 
 use serde_json::Value;
 use vyges_grt::{
-    edge_in_window, end_index, maze_route_msmd_order_3d, prelude, skips_for_slack, EdgeResult,
+    edge_in_window, end_index, maze_route_msmd_order_3d, prelude, skips_for_slack, EdgeResult, STA_INF,
     Maze3DCall, Maze3DEdgeWork, Maze3DEvent, OrderedNet, FINAL_RES_AWARE_NETS_PERCENTAGE,
     HIGH_DETOUR_PENALTY, LOW_DETOUR_PENALTY,
 };
@@ -84,7 +84,18 @@ fn replay(g: &Value) -> usize {
             net_id: int(&o[0]) as usize,
             slack: f32::from_bits(o[1].as_u64().expect("bits") as u32),
             res_aware: int(&o[2]) == 1,
+            // Captures from before #12465 carry no clock flag.
+            is_clock: o.get(3).is_some_and(|v| int(v) == 1),
         }).collect();
+        // ⚠️ A capture from before OpenROAD #12465 (b6cfa691 pin) carries no clock flag, and its
+        // reference walked an UNCONSTRAINED non-clock net in a resistance-aware call; the rule now
+        // skips it. Such a call is the old rule's evidence, not the new one's: left out until the
+        // capture is regenerated at the pin (the rule's own witness is
+        // `the_resistance_aware_walk_skips_unconstrained_non_clock_nets`).
+        let pre_12465 = c["order"].as_array().expect("order").iter().all(|o| o.get(3).is_none());
+        if pre_12465 && call.resistance_aware && order.iter().any(|o| o.slack == STA_INF) {
+            continue;
+        }
         let events = c["events"].as_array().expect("events");
 
         // What the reference walked, rebuilt as the driver's own event type — and, per reached
@@ -206,13 +217,51 @@ fn the_edge_window_is_exclusive_at_both_ends() {
     assert!(!edge_in_window(40, &c));
 }
 
-/// ⚠️ Zero slack is skipped; nothing is skipped outside resistance-aware, or when incremental.
+/// ⚠️ Zero slack is skipped; nothing is skipped outside resistance-aware; incremental skips only
+/// unconstrained non-clock nets (OpenROAD #12465, in the b6cfa691 pin).
 #[test]
 fn slack_skips_need_resistance_aware_and_not_incremental() {
-    assert!(skips_for_slack(&call(true, false), 0.0));
-    assert!(!skips_for_slack(&call(true, false), -1e-9));
-    assert!(!skips_for_slack(&call(true, true), 5.0));
-    assert!(!skips_for_slack(&call(false, false), 5.0));
+    assert!(skips_for_slack(&call(true, false), 0.0, false));
+    assert!(!skips_for_slack(&call(true, false), -1e-9, false));
+    assert!(!skips_for_slack(&call(true, true), 5.0, false));
+    assert!(!skips_for_slack(&call(false, false), 5.0, false));
+    assert!(!skips_for_slack(&call(false, true), STA_INF, false));
+}
+
+/// Port of upstream gtests (TestMaze3D, OpenROAD #12465): which nets the resistance-aware 3D
+/// maze walk SKIPS (keeping their old routes) and which it reroutes.
+/// - IncrementalResistanceAwareSkipsOnlyUnconstrainedNonClockNets: incremental, only the
+///   unconstrained non-clock net is skipped; the unconstrained clock net and every finite slack
+///   (positive, zero, negative) are routed.
+/// - InitialResistanceAwareSkipsNonNegativeSlackAndUnconstrained: initial, the unconstrained,
+///   positive and zero nets are skipped; only the negative one is routed.
+/// - NonResistanceAwareRoutesUnconstrainedNets: outside resistance-aware nothing is skipped.
+#[test]
+fn the_resistance_aware_walk_skips_unconstrained_non_clock_nets() {
+    struct Count;
+    impl Maze3DEdgeWork for Count {
+        fn num_edges(&self, _: usize) -> usize {
+            1
+        }
+        fn edge_len(&mut self, _: usize, _: usize) -> i32 {
+            5
+        }
+        fn route_edge(&mut self, _: usize, _: usize) -> EdgeResult {
+            EdgeResult::default()
+        }
+    }
+    let net = |net_id, slack, is_clock| OrderedNet { net_id, slack, res_aware: true, is_clock };
+    let skipped = |c: &Maze3DCall, order: &[OrderedNet]| -> Vec<usize> {
+        maze_route_msmd_order_3d(c, order, &mut Count).0.iter().filter_map(|e| match e {
+            Maze3DEvent::Net { net, skipped: true } => Some(*net),
+            _ => None,
+        }).collect()
+    };
+    let order = [net(0, STA_INF, false), net(1, STA_INF, true), net(2, 1.0, false), net(3, 0.0, false), net(4, -1.0, false)];
+    assert_eq!(skipped(&call(true, true), &order), [0], "incremental: only the unconstrained non-clock net");
+    let initial = [net(0, STA_INF, false), net(2, 1.0, false), net(3, 0.0, false), net(4, -1.0, false)];
+    assert_eq!(skipped(&call(true, false), &initial), [0, 2, 3], "initial: non-negative and unconstrained");
+    assert!(skipped(&call(false, true), &[net(0, STA_INF, false)]).is_empty(), "not resistance-aware: routed");
 }
 
 /// The prelude sets nothing outside resistance-aware mode, and never overrides a fixed percentage.
@@ -241,7 +290,7 @@ fn retry_passes_revisit_the_sorted_list_until_the_cap() {
             EdgeResult { retry: vec![2, edge.min(1), 2], recovered: edge == 0 }
         }
     }
-    let order = [OrderedNet { net_id: 0, slack: -1.0, res_aware: true }];
+    let order = [OrderedNet { net_id: 0, slack: -1.0, res_aware: true, is_clock: false }];
     let (ev, recovered) = maze_route_msmd_order_3d(&call(true, true), &order, &mut Always);
     let passes: Vec<_> = ev.iter().filter_map(|e| match e {
         Maze3DEvent::Pass { iter, stop, retry } => Some((*iter, *stop, retry.clone())),

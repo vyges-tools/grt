@@ -74,6 +74,8 @@ pub struct PassNet {
     pub layer_cost: Vec<i8>,
     pub slack: f32,
     pub res_aware: bool,
+    /// `FrNet::isClock()` (the unconstrained-net skip spares clock nets, #12465).
+    pub is_clock: bool,
     /// The value `resistance_aware_` holds while this net is routed (the driver sets it from the
     /// net only in a resistance-aware call; otherwise it keeps whatever it held).
     pub effective_resistance_aware: bool,
@@ -303,7 +305,7 @@ pub fn maze_route_3d_pass(params: PassParams, grid: &mut PassGrid, nets: &mut [P
     let order: Vec<OrderedNet> = nets
         .iter()
         .enumerate()
-        .map(|(i, n)| OrderedNet { net_id: i, slack: n.slack, res_aware: n.res_aware })
+        .map(|(i, n)| OrderedNet { net_id: i, slack: n.slack, res_aware: n.res_aware, is_clock: n.is_clock })
         .collect();
     let mut work = PassWork { grid, nets, params };
     let (_events, recovered) = maze_route_msmd_order_3d(&params.call, &order, &mut work);

@@ -690,6 +690,7 @@ pub fn maze_route_msmd_order_3d_all(order: &[usize], nets: &[RsmtNet<'_>], attrs
             layer_cost: attrs[id].layer_edge_cost[..nl].to_vec(),
             slack: state[id].slack,
             res_aware: state[id].res_aware,
+            is_clock: attrs[id].is_clock,
             effective_resistance_aware: effective,
             wire: (0..nl).map(|l| price(l, l, false)).collect(),
             down: (0..nl).map(|l| (l > 0).then(|| price(l, l - 1, true))).collect(),

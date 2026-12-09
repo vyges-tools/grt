@@ -35,7 +35,12 @@ pub struct OrderedNet {
     pub net_id: usize,
     pub slack: f32,
     pub res_aware: bool,
+    /// `FrNet::isClock()`.
+    pub is_clock: bool,
 }
+
+/// `sta::INF` (a `float`): the slack of a net no path constrains.
+pub const STA_INF: f32 = 1e30;
 
 /// One call's parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,10 +85,13 @@ pub fn end_index(order_len: usize, resistance_aware: bool) -> usize {
     }
 }
 
-/// ⚠️ Positive-slack nets are skipped only in a resistance-aware, NON-incremental call — and
-/// `>= 0`, so zero slack is skipped too.
-pub fn skips_for_slack(call: &Maze3DCall, slack: f32) -> bool {
-    call.resistance_aware && !call.incremental && slack >= 0.0
+/// ⚠️ Only in a resistance-aware call: an UNCONSTRAINED non-clock net (slack exactly `sta::INF`)
+/// is skipped, incremental or not (OpenROAD #12465, in the b6cfa691 pin); and in a NON-incremental
+/// call a net with slack `>= 0` (zero included) is skipped too. An unconstrained clock net is
+/// routed in an incremental call.
+pub fn skips_for_slack(call: &Maze3DCall, slack: f32, is_clock: bool) -> bool {
+    let unconstrained = slack == STA_INF && !is_clock;
+    call.resistance_aware && (unconstrained || (!call.incremental && slack >= 0.0))
 }
 
 /// ⛔ Exclusive at BOTH ends: `len >= ub || len <= lb` is outside.
@@ -144,7 +152,7 @@ pub fn maze_route_msmd_order_3d(
 
     for entry in &order[..end_index(order.len(), call.resistance_aware)] {
         let net = entry.net_id;
-        if skips_for_slack(call, entry.slack) {
+        if skips_for_slack(call, entry.slack, entry.is_clock) {
             events.push(Maze3DEvent::Net { net, skipped: true });
             continue;
         }
