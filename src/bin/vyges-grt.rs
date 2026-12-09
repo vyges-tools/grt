@@ -1677,7 +1677,7 @@ fn run(job: &Value) -> Result<Value, Fail> {
                         continue;
                     }
                     Some("end") => {
-                        let dirty = incremental.take().ok_or_else(|| Fail::Refused("-end_incremental without -start_incremental".into()))?;
+                        let dirty = end_incremental_bracket(&mut incremental)?;
                         let (c, cg) = cugr_state.as_mut().ok_or_else(|| Fail::Refused("cugr: no router state".into()))?;
                         // updateDirtyRoutesCugr over dirty_nets_ (a PtrSet: block order).
                         let list = dirty.in_block_order(&db.net_names());
@@ -2595,8 +2595,29 @@ fn placement_networks(db: &Db, rc: &mut vyges_est::rc::Rc, opts: &RouteOptions) 
     Ok(Some(out))
 }
 
+/// `GlobalRouter::endIncremental`'s first check: an `-end_incremental` with no `-start_incremental`
+/// before it is the reference's error GRT-1255 (OpenROAD #12417, in the b6cfa691 pin; it crashed
+/// before), not a refusal.
+fn end_incremental_bracket(incremental: &mut Option<vyges_grt::callbacks::DirtyNets>) -> Result<vyges_grt::callbacks::DirtyNets, Fail> {
+    incremental.take().ok_or_else(|| Fail::Error("[ERROR GRT-1255] global_route -end_incremental requires a prior global_route -start_incremental.".into()))
+}
+
 #[cfg(test)]
 mod tests {
+    // Upstream rule (`endIncremental`, OpenROAD #12417): no started bracket is GRT-1255, an error
+    // with the reference's text (upstream test incremental_end_without_start).
+    #[test]
+    fn end_incremental_without_start_is_grt_1255() {
+        let mut none = None;
+        match super::end_incremental_bracket(&mut none) {
+            Err(super::Fail::Error(m)) => assert_eq!(m, "[ERROR GRT-1255] global_route -end_incremental requires a prior global_route -start_incremental."),
+            _ => panic!("an error"),
+        }
+        let mut started = Some(vyges_grt::callbacks::DirtyNets::default());
+        assert!(super::end_incremental_bracket(&mut started).is_ok());
+        assert!(started.is_none(), "the bracket is closed");
+    }
+
     #[test]
     fn violation_blocks_span_other_tracers_lines() {
         let p = std::env::temp_dir().join(format!("vyg-viol-{}.ant", std::process::id()));
