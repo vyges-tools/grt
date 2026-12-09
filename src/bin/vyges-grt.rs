@@ -1636,6 +1636,9 @@ fn run(job: &Value) -> Result<Value, Fail> {
                 opts.nets_to_route = Some(pats.iter().flat_map(|p| names.iter().filter(|n| glob(p, n)).cloned().collect::<Vec<_>>()).collect());
             }
             "global_route" => {
+                if cugr_ignores_fastroute_flags(step) {
+                    (&mut log as &mut dyn vyges_grt::log::Sink).warn("GRT", 717, "-critical_nets_percentage, -resistance_aware and -res_aware_nets_percentage apply to FastRoute only; CUGR is timing driven whenever timing is available.");
+                }
                 congestion_only_check(step)?;
                 opts.verbose = step["verbose"].as_bool().unwrap_or(false);
                 opts.allow_congestion = step["allow_congestion"].as_bool().unwrap_or(false);
@@ -1656,13 +1659,16 @@ fn run(job: &Value) -> Result<Value, Fail> {
                 // into later calls like the router's member.
                 // setResistanceAware; setResAwareNetsPercentage — zeroed (GRT-308) when not enabled,
                 // and FIXED from then on either way.
+                // The router this call configures: the Tcl calls set_use_cugr only outside the
+                // incremental bracket. The percentages are FastRoute's members: under CUGR both
+                // setters return first (OpenROAD #12450), so neither is set nor fixed.
+                let cugr_call = if step["incremental"].is_string() { routed_by_cugr } else { step["use_cugr"].as_bool() == Some(true) };
                 opts.resistance_aware = step["resistance_aware"].as_bool().unwrap_or(false);
                 if let Some(p) = step["res_aware_nets_percentage"].as_f64() {
-                    opts.res_aware_nets_percentage = Some(if opts.resistance_aware { p as f32 } else { 0.0 });
+                    if !cugr_call {
+                        opts.res_aware_nets_percentage = Some(if opts.resistance_aware { p as f32 } else { 0.0 });
+                    }
                 }
-                // The router this call configures: the Tcl calls set_use_cugr only outside the
-                // incremental bracket. The percentage is that router's member.
-                let cugr_call = if step["incremental"].is_string() { routed_by_cugr } else { step["use_cugr"].as_bool() == Some(true) };
                 if let Some(p) = step["critical_nets_percentage"].as_f64() {
                     critical_nets.set_critical_nets_percentage(cugr_call, p as f32, opts.liberty.is_some());
                 }
@@ -2614,6 +2620,14 @@ fn congestion_only_check(step: &Value) -> Result<(), Fail> {
     Err(Fail::Refused("global_route -congestion_only (the 2D congestion estimate) is not modelled".into()))
 }
 
+/// The Tcl's GRT-0717 (OpenROAD #12450, in the b6cfa691 pin): a call with `-use_cugr` that also
+/// gives `-resistance_aware`, `-res_aware_nets_percentage` or `-critical_nets_percentage` is
+/// warned that those are FastRoute's — after the flags are set, before `-congestion_only` is read.
+fn cugr_ignores_fastroute_flags(step: &Value) -> bool {
+    step["use_cugr"].as_bool() == Some(true)
+        && (step["resistance_aware"].as_bool() == Some(true) || step["res_aware_nets_percentage"].is_number() || step["critical_nets_percentage"].is_number())
+}
+
 /// `GlobalRouter::endIncremental`'s first check: an `-end_incremental` with no `-start_incremental`
 /// before it is the reference's error GRT-1255 (OpenROAD #12417, in the b6cfa691 pin; it crashed
 /// before), not a refusal.
@@ -2626,6 +2640,18 @@ mod tests {
     // Upstream rules (OpenROAD #12441): `-congestion_only` with an incremental bracket is the
     // Tcl's GRT-0344, with CUGR `globalRoute`'s GRT-0340; alone it is refused by name (the 2D
     // estimate is not modelled); without it nothing changes.
+    // Upstream rule (GlobalRouter.tcl, OpenROAD #12450): GRT-0717 fires only on a `-use_cugr` call
+    // that also names a FastRoute-only timing flag; `-resistance_aware` counts only when present.
+    #[test]
+    fn a_cugr_call_with_a_fastroute_timing_flag_is_warned() {
+        use serde_json::json;
+        assert!(super::cugr_ignores_fastroute_flags(&json!({"use_cugr": true, "critical_nets_percentage": 0.0})));
+        assert!(super::cugr_ignores_fastroute_flags(&json!({"use_cugr": true, "resistance_aware": true})));
+        assert!(super::cugr_ignores_fastroute_flags(&json!({"use_cugr": true, "res_aware_nets_percentage": 20.0})));
+        assert!(!super::cugr_ignores_fastroute_flags(&json!({"use_cugr": true, "resistance_aware": false})));
+        assert!(!super::cugr_ignores_fastroute_flags(&json!({"critical_nets_percentage": 30.0})));
+    }
+
     #[test]
     fn congestion_only_is_checked_then_refused() {
         use serde_json::json;
