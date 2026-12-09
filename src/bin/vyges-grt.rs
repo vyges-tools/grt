@@ -1702,7 +1702,9 @@ fn run(job: &Value) -> Result<Value, Fail> {
                         }
                         // updateRoutes' returned nets are not read on this path.
                         let (mut saved, _moved) = res.map_err(|e| classify(e.to_string()))?;
-                        // endIncremental: reportIncrementalCongestion (GRT-0128).
+                        // endIncremental: reportIncrementalCongestion (GRT-0128), then
+                        // finishGlobalRouting, whose saveCongestion makes the router congested on
+                        // CUGR's overflow alone (GRT-0115 below, after saveGuides).
                         vyges_grt::cugr::report_incremental_congestion(c, &mut log);
                         // finishGlobalRouting → saveGuides(every net): a net with a route is
                         // rewritten, the others keep what they have. It also writes the router
@@ -1715,6 +1717,7 @@ fn run(job: &Value) -> Result<Value, Fail> {
                             guides.insert(ng.net.clone(), ng.guides.iter().map(|x| (x.box_.x_min, x.box_.y_min, x.box_.x_max, x.box_.y_max, cg.layer_names[&x.layer].clone())).collect());
                             db_guides.insert(ng.net.clone(), ng.guides);
                         }
+                        vyges_grt::finish::congestion_verdict(c.grid.total_overflow() > 0, opts.allow_congestion, true, &mut log);
                         continue;
                     }
                     _ => {}
