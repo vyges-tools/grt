@@ -109,6 +109,31 @@ pub fn net_is_covered(route: &[GSegment], pins: &[crate::Pin]) -> Vec<usize> {
     (0..pins.len()).filter(|&k| !route.iter().any(|s| segment_covers_pin(s, &pins[k]))).collect()
 }
 
+/// `loadRoutingFromDBGuides`' route (the rsz-undo restore): each guide box walked into per-gcell
+/// steps (`boxToGlobalRouting`), `dedupViaSegments`, `addImplicitVias`, the coverage check on that
+/// per-gcell route — `Err` with the uncovered pins' indices — and then, as of OpenROAD #12616,
+/// `mergeSegments` against the pins.
+///
+/// 🔑 Upstream merges only AFTER the coverage check, once the pins sit where the restore leaves
+/// them: a pin's grid point must not be merged through. Before #12616 the restored route stayed one
+/// segment per gcell, and est's segment-median estimate is not additive across those splits.
+pub fn route_restored_from_guides(guides: &[((i32, i32, i32, i32), i32, i32)], tile_size: i32, pins: &[crate::Pin],
+                                  block_min_routing_layer: i32) -> Result<Vec<GSegment>, Vec<usize>> {
+    let mut route = Vec::new();
+    for &(bx, layer, via_layer) in guides {
+        box_to_global_routing(bx, layer, via_layer, tile_size, &mut route);
+    }
+    dedup_via_segments(&mut route);
+    add_implicit_vias(&mut route);
+    let uncovered = net_is_covered(&route, pins);
+    if !uncovered.is_empty() {
+        return Err(uncovered);
+    }
+    let grid_pins: Vec<crate::findrouting::GridPin> = pins.iter().map(|p| (p.on_grid_x, p.on_grid_y, p.connection_layer)).collect();
+    crate::findrouting::merge_segments(&grid_pins, &mut route, block_min_routing_layer);
+    Ok(route)
+}
+
 /// `loadGuidesFromDB`'s tail for one net's route, the same under both engines:
 /// `dedupViaSegments`, `addImplicitVias`, then `mergeSegments` against the net's pins.
 pub fn finish_loaded_route(route: &mut Vec<GSegment>, pins: &[crate::findrouting::GridPin], block_min_routing_layer: i32) {
@@ -251,6 +276,37 @@ pub fn pruned_merged_route(route: &[crate::GSegment], pins: &[PruneNode], x_min:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pin(x: i32, y: i32, l: i32) -> crate::Pin {
+        crate::Pin { connection_layer: l, on_grid_x: x, on_grid_y: y }
+    }
+
+    /// Upstream rule (#12616, TestGuideRestore `EcoUndoPreservesVias` / `EcoUndoMatchesFreshLoad`):
+    /// a route restored from guides is merged like every other route — a four-gcell run on one
+    /// layer between two pins is ONE segment, not three per-gcell steps.
+    #[test]
+    fn a_restored_route_is_merged() {
+        let guides = [((100, 0, 500, 100), 2, 2)];
+        let r = route_restored_from_guides(&guides, 100, &[pin(150, 50, 2), pin(450, 50, 2)], 1).unwrap();
+        assert_eq!(r, vec![GSegment::new(150, 50, 2, 450, 50, 2)]);
+    }
+
+    /// Upstream rule: the merge counts the pins, so a pin's grid point is never merged through —
+    /// the run splits at a third pin in its middle.
+    #[test]
+    fn a_restored_route_is_not_merged_through_a_pin() {
+        let guides = [((100, 0, 500, 100), 2, 2)];
+        let pins = [pin(150, 50, 2), pin(250, 50, 2), pin(450, 50, 2)];
+        let r = route_restored_from_guides(&guides, 100, &pins, 1).unwrap();
+        assert_eq!(r, vec![GSegment::new(150, 50, 2, 250, 50, 2), GSegment::new(250, 50, 2, 450, 50, 2)]);
+    }
+
+    /// The coverage check runs first, on the per-gcell route: an uncovered pin is refused.
+    #[test]
+    fn an_uncovered_pin_is_reported_before_any_merge() {
+        let guides = [((100, 0, 500, 100), 2, 2)];
+        assert_eq!(route_restored_from_guides(&guides, 100, &[pin(150, 50, 2), pin(650, 50, 2)], 1), Err(vec![1]));
+    }
 
     /// A tile-aligned box one tile high and three long (as `saveGuides` writes it) becomes two
     /// steps between tile centres: low corner up half a tile, high corner back half a tile.

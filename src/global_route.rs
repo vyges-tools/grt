@@ -2823,7 +2823,7 @@ pub fn update_dirty_routes_fast_route_logged(db: &mut Db, opts: &RouteOptions, a
     }
     // clearNetsToRoute, then updateDirtyNets.
     let fresh = update_net_pins(db, opts, a)?;
-    let dirty_nets = update_dirty_nets(a, &fresh, dirty)?;
+    let dirty_nets = update_dirty_nets(a, &fresh, dirty, db.block_get_min_routing_layer())?;
     if opts.verbose {
         log.info("GRT", 9, format!("rerouting {} nets.", dirty_nets.len()));
     }
@@ -2888,7 +2888,7 @@ fn pin_key(n: &RouterNet) -> Vec<(i32, i32, i32)> {
 /// A held net FastRoute has no id for (one `addNet` made) is compared against the pins it was held
 /// with; when they changed and it now has two pins or more, `initNetlist` → `makeFastrouteNet` gives
 /// it the next id (`FastRouteCore::addNet` appends) — assigned here, in the same order.
-fn update_dirty_nets(a: &mut AfterRoute, fresh: &std::collections::BTreeMap<String, RouterNet>, dirty: &[String]) -> Res<Vec<usize>> {
+fn update_dirty_nets(a: &mut AfterRoute, fresh: &std::collections::BTreeMap<String, RouterNet>, dirty: &[String], block_min: i32) -> Res<Vec<usize>> {
     // The old variable's path (it still works in any binary linking this library; grt's own maps
     // it onto the group), else `vy_incr_pins` on: the debug directory's file.
     let incr_pins_file: Option<std::path::PathBuf> = std::env::var_os("VYGES_GRT_INCR_TRACE")
@@ -2904,7 +2904,7 @@ fn update_dirty_nets(a: &mut AfterRoute, fresh: &std::collections::BTreeMap<Stri
         // `!loadRoutingFromDBGuides(db_net)` is the next test: a net an undo gave its guides back
         // takes its route from them, and is not re-routed.
         if !res_aware && a.restore_from_guides.contains(name) && a.db_guides.get(name).is_some_and(|g| !g.is_empty()) {
-            load_routing_from_db_guides(a, fresh, name)?;
+            load_routing_from_db_guides(a, fresh, name, block_min)?;
             // the route restored, a merged net is checked and pruned all the same
             if a.merged.remove(name).is_some() {
                 let route = a.net_routes.iter().find(|r| &r.name == name).map(|r| r.segments.clone()).unwrap_or_default();
@@ -3038,13 +3038,13 @@ fn prune_merged_net_route(a: &mut AfterRoute, fresh: &std::collections::BTreeMap
 /// `GlobalRouter::loadRoutingFromDBGuides(db_net)` on a net with guides and the restore flag: its
 /// current routing released (`updateNetResources(net, true)` for a route restored before, else
 /// `clearNetRoute`); `routes_` rebuilt from the guides in list order (`boxToGlobalRouting`), then
-/// `dedupViaSegments` and `addImplicitVias` — ⚠️ no `mergeSegments`, unlike the full guide load;
-/// the flag cleared, the net restored, `makeFastrouteNet` (its id reset, or the next one for a net
+/// `dedupViaSegments` and `addImplicitVias`, the coverage check, then (OpenROAD #12616)
+/// `mergeSegments` against the net's pins, as the full guide load does; the flag cleared, the net restored, `makeFastrouteNet` (its id reset, or the next one for a net
 /// the router has none for — one an undo created again) and `updateNetResources(net, false)`.
 ///
 /// ⛔ A pin the rebuilt route does not cover (`updateUncoveredPinsPositions`' repair, or its
 /// GRT-0304 fallback to a re-route) is refused.
-fn load_routing_from_db_guides(a: &mut AfterRoute, fresh: &std::collections::BTreeMap<String, RouterNet>, name: &str) -> Res<()> {
+fn load_routing_from_db_guides(a: &mut AfterRoute, fresh: &std::collections::BTreeMap<String, RouterNet>, name: &str, block_min: i32) -> Res<()> {
     let id_now = live_id(a, name);
     if let Some(id) = id_now {
         if a.final_state[id].segments_restored {
@@ -3058,18 +3058,14 @@ fn load_routing_from_db_guides(a: &mut AfterRoute, fresh: &std::collections::BTr
         }
     }
     let tile = a.jumper_grid.grid.tile_size;
-    let mut route = Vec::new();
-    for g in &a.db_guides[name] {
-        crate::restore::box_to_global_routing((g.box_.x_min, g.box_.y_min, g.box_.x_max, g.box_.y_max), g.layer, g.via_layer, tile, &mut route);
-    }
-    crate::restore::dedup_via_segments(&mut route);
-    crate::restore::add_implicit_vias(&mut route);
+    let guides: Vec<_> = a.db_guides[name].iter().map(|g| ((g.box_.x_min, g.box_.y_min, g.box_.x_max, g.box_.y_max), g.layer, g.via_layer)).collect();
     let n = fresh.get(name).ok_or_else(|| format!("net {name}: restored from guides with fewer than two pins — not modelled"))?.clone();
     let pins: Vec<crate::Pin> = n.net_pins.iter().map(|p| crate::Pin { connection_layer: p.connection_layer, on_grid_x: p.on_grid.0, on_grid_y: p.on_grid.1 }).collect();
-    let uncovered = crate::restore::net_is_covered(&route, &pins);
-    if !uncovered.is_empty() {
-        return Err(format!("net {name}: {} pin(s) not covered by the guides an undo restored — updateUncoveredPinsPositions is not modelled", uncovered.len()).into());
-    }
+    // The rebuild, the coverage check, then `mergeSegments` (OpenROAD #12616) — before the
+    // resources are taken, which walk the merged route.
+    let route = crate::restore::route_restored_from_guides(&guides, tile, &pins, block_min).map_err(|uncovered| {
+        format!("net {name}: {} pin(s) not covered by the guides an undo restored — updateUncoveredPinsPositions is not modelled", uncovered.len())
+    })?;
     a.restore_from_guides.remove(name);
     let id = match id_now {
         Some(id) => {
