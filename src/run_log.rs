@@ -10,18 +10,24 @@ use crate::run::Stage;
 
 pub struct RunLines {
     verbose: bool,
+    /// Each net's name, by the router's net id (GRT-0273 names the net).
+    net_names: Vec<String>,
     overflow_iterations: i32,
     started: bool,
     lines: Vec<Msg>,
 }
 
 impl RunLines {
-    pub fn new(verbose: bool, overflow_iterations: i32) -> RunLines {
-        RunLines { verbose, overflow_iterations, started: false, lines: Vec::new() }
+    pub fn new(verbose: bool, overflow_iterations: i32, net_names: Vec<String>) -> RunLines {
+        RunLines { verbose, net_names, overflow_iterations, started: false, lines: Vec::new() }
     }
 
     fn info(&mut self, tool: &'static str, id: u16, text: String) {
         self.lines.push(Msg::Coded { level: crate::log::Level::Info, tool, id, text });
+    }
+
+    fn warn(&mut self, tool: &'static str, id: u16, text: String) {
+        self.lines.push(Msg::Coded { level: crate::log::Level::Warning, tool, id, text });
     }
 
     /// One stage event.
@@ -38,6 +44,20 @@ impl RunLines {
             for v in viol.iter() {
                 let (tool, id, text) = crate::estimate::edge_usage_message(v, crate::estimate::CongestionPolicy::Allow);
                 self.lines.push(Msg::Coded { level: crate::log::Level::Warning, tool, id, text });
+            }
+            return;
+        }
+        // `applySoftNDR` warns GRT-0273 per demoted net, whatever the verbosity.
+        if let Stage::Loop(LoopEvent::SoftNdr { net }) = s {
+            let text = format!("Disabled NDR (to reduce congestion) for net: {}", self.net_names.get(*net).map_or("", String::as_str));
+            self.warn("GRT", 273, text);
+            return;
+        }
+        // `disableNDRForCongestedNets` warns the count (GRT-0297), then `applySoftNDR` each net.
+        if let Stage::NdrDisabled(ids) = s {
+            self.warn("GRT", 297, format!("Disabling NDR for {} congested nets", ids.len()));
+            for &net in ids.iter() {
+                self.stage(&Stage::Loop(&LoopEvent::SoftNdr { net }));
             }
             return;
         }
@@ -98,15 +118,40 @@ mod tests {
     #[test]
     fn run_lines_in_order() {
         let fin = Finish3d { vias: ViaCounts { pin_nodes: 7, steiner_nodes: 3 }, overflow: Default::default(), num_via: 0, defects: vec![], pin_stacks: 0 };
-        let mut r = RunLines::new(true, 50);
+        let mut r = RunLines::new(true, 50, Vec::new());
         let evs = [before(1), before(2), before(1)];
         for e in &evs {
             r.stage(&Stage::Loop(e));
         }
         r.stage(&Stage::B19(&fin));
         assert_eq!(texts(&mut r), ["101 Running extra iterations to remove congestion.", "102 Start extra iteration 1/50", "102 Start extra iteration 2/50", "102 Start extra iteration 1/50", "197 Via related to pin nodes: 7", "198 Via related Steiner nodes: 3", "199 Via filling finished.", "111 Final number of vias: 0", "112 Final usage 3D: 0"]);
-        let mut q = RunLines::new(false, 50);
+        let mut q = RunLines::new(false, 50, Vec::new());
         q.stage(&Stage::Loop(&evs[0]));
         assert!(texts(&mut q).is_empty());
+    }
+
+    /// Rule (`applySoftNDR`): each demoted net is warned GRT-0273 by name, in demotion order,
+    /// verbose or not.
+    #[test]
+    fn a_soft_ndr_demotion_warns_grt_0273_per_net() {
+        let mut r = RunLines::new(false, 50, vec!["a".into(), "clk".into(), "b".into()]);
+        r.stage(&Stage::Loop(&LoopEvent::SoftNdr { net: 1 }));
+        r.stage(&Stage::Loop(&LoopEvent::SoftNdr { net: 0 }));
+        let mut v: Vec<Msg> = Vec::new();
+        r.write(&mut v);
+        let lines: Vec<String> = v.iter().map(|m| m.line()).collect();
+        assert_eq!(lines, ["[WARNING GRT-0273] Disabled NDR (to reduce congestion) for net: clk", "[WARNING GRT-0273] Disabled NDR (to reduce congestion) for net: a"]);
+    }
+
+    /// Rule (`disableNDRForCongestedNets`): the count of congested NDR nets is warned first
+    /// (GRT-0297), then each net's demotion (GRT-0273), verbose or not.
+    #[test]
+    fn r17_warns_the_count_then_each_net() {
+        let mut r = RunLines::new(false, 50, vec!["a".into(), "clk".into()]);
+        r.stage(&Stage::NdrDisabled(&[1, 0]));
+        let mut v: Vec<Msg> = Vec::new();
+        r.write(&mut v);
+        let lines: Vec<String> = v.iter().map(|m| m.line()).collect();
+        assert_eq!(lines, ["[WARNING GRT-0297] Disabling NDR for 2 congested nets", "[WARNING GRT-0273] Disabled NDR (to reduce congestion) for net: clk", "[WARNING GRT-0273] Disabled NDR (to reduce congestion) for net: a"]);
     }
 }

@@ -776,7 +776,7 @@ impl RunObserver for ChainCheck<'_, '_> {
         let at_b = self.at_b;
         match s {
             // The guard's warnings carry no captured state; they never stop a run.
-            Stage::EdgeUsage(_) => true,
+            Stage::EdgeUsage(_) | Stage::NdrDisabled(_) => true,
             Stage::R5(sum) => {
                 check_call(&format!("{at} (R5)"), self.c5, self.cn, R5_FLAGS, sum, state, g2d, self.red, self.ndr, self.seen);
                 true
@@ -876,6 +876,7 @@ impl RunObserver for ChainCheck<'_, '_> {
                         self.prev_scan = Some(*scan);
                         if kind == &PassKind::Main { self.seen.loop_iterations += 1 } else { self.seen.loop_extra_stops += 1 }
                     }
+                    LoopEvent::SoftNdr { .. } => {}
                 }
                 true
             }

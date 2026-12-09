@@ -111,6 +111,9 @@ pub enum Stage<'a> {
     /// overflow scan checks): the offending edges, in call order, each a warning (GRT-0251 /
     /// GRT-0299). Sent just before the stage it precedes; cannot stop the run.
     EdgeUsage(&'a [crate::estimate::UsageViolation]),
+    /// R17's demotions (`disableNDRForCongestedNets`), by net id in demotion order; sent only
+    /// when it demoted some. Cannot stop the run.
+    NdrDisabled(&'a [usize]),
 }
 
 /// Watches the run. `false` from a stoppable stage ends the run there.
@@ -343,6 +346,9 @@ pub fn fastroute_run(inp: &RunInputs<'_>, state: &mut [NetState], obs: &mut dyn 
             let soft = crate::softndr::NdrNet { is_soft_ndr: true, ..net };
             crate::softndr::update_net_3d_usage(&soft, 1, &mut Usage3d(&mut g3));
             r17_demoted.push(id);
+        }
+        if !r17_demoted.is_empty() {
+            let _ = obs.stage(Stage::NdrDisabled(&r17_demoted), &g2d, Some(&g3), &*state);
         }
         guard.check(&g2d.est)?; // `getOverflow2Dmaze` → `check2DEdgesUsage`
         past_cong = g2d.get_overflow_2d_maze().total_overflow;

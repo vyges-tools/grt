@@ -119,6 +119,8 @@ pub enum LoopEvent {
     Before { params: MsmdParams, schedule: LoopSchedule },
     /// After any pass and its `getOverflow2Dmaze`.
     After { kind: PassKind, iter: i32, scan: Overflow2DScan },
+    /// `applySoftNDR` demoted this net (by id), in demotion order.
+    SoftNdr { net: usize },
 }
 
 /// What the loop leaves for the finalisation.
@@ -432,6 +434,9 @@ pub fn congestion_loop(
         // list and nothing happens.
         if total_overflow > 0 && (minofl_stagnant > SOFT_NDR_STAGNANT_TH || i > SOFT_NDR_MAX_ITER) {
             let demoted = soft_ndr_demotion(net_ids, nets, &start.has_ndr, state, grid)?;
+            for &net in &demoted {
+                on(&LoopEvent::SoftNdr { net }, grid.g, state);
+            }
             if !demoted.is_empty() {
                 soft_ndr.extend(demoted);
                 minofl_stagnant = 0;

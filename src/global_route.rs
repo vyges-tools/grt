@@ -2223,7 +2223,7 @@ pub fn route_design(db: &mut Db, opts: &RouteOptions, stt: SteinerBuilder<'_>, f
         }
     }
     let mut state = vec![NetState::default(); nets.len()];
-    let mut ov = Observer { overflow: 0, cnp: t.config.critical_nets_percentage, res_aware: opts.resistance_aware, snapshot: opts.keep_parasitics, trees: None, g3: None, g2d: None, lines: crate::run_log::RunLines::new(opts.verbose, opts.congestion_iterations) };
+    let mut ov = Observer { overflow: 0, cnp: t.config.critical_nets_percentage, res_aware: opts.resistance_aware, snapshot: opts.keep_parasitics, trees: None, g3: None, g2d: None, lines: crate::run_log::RunLines::new(opts.verbose, opts.congestion_iterations, nets.iter().map(|n| n.name.clone()).collect()) };
     let run = {
         let _s = crate::dbg::stage("FastRouteCore::run");
         fastroute_run(&inp, &mut state, &mut ov)
