@@ -545,7 +545,7 @@ pub struct CugrGuides {
 /// exports nothing for (local, or under two pins) is left to `addRemainingGuides`. Unlike
 /// FastRoute's tail there is no `connectPadPins` and no `mergeSegments`, and a CUGR guide is never
 /// marked congested. `isLocal` is asked of the pins AFTER they moved.
-pub fn cugr_guides(db: &mut Db, opts: &RouteOptions, cugr: &Cugr, clock_nets: &BTreeSet<String>, alphas: &[f32], slack: f32, log: &mut dyn crate::log::Sink) -> Res<CugrGuides> {
+pub fn cugr_guides(db: &mut Db, opts: &RouteOptions, cugr: &Cugr, clock_nets: &BTreeSet<String>, alphas: &[f32], slack: f32) -> Res<CugrGuides> {
     use crate::findrouting::{add_remaining_guides, RemainingNet};
     // initRoutingGrid: layers, tracks and the core grid the guide boxes are cut on.
     let t = crate::global_route::setup_tech(db, opts)?;
@@ -563,7 +563,9 @@ pub fn cugr_guides(db: &mut Db, opts: &RouteOptions, cugr: &Cugr, clock_nets: &B
             connected_by_abutment: n.connected_by_abutment,
         })
         .collect();
-    let mut nets = crate::global_route::discover_net_pins(db, &t, &db_nets, &candidates, opts, None, log)?;
+    // The nets and pins initNets found before CUGR ran: its lines (GRT-0280/0281 and the pin
+    // checks) were written then, once — this rediscovery writes none of them again.
+    let mut nets = crate::global_route::discover_net_pins(db, &t, &db_nets, &candidates, opts, None, &mut Vec::<crate::log::Msg>::new())?;
     let pin_grid = crate::pins::PinGrid {
         die: t.core.area,
         tile_size: t.core.tile_size,
