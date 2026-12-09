@@ -1706,6 +1706,12 @@ fn run(job: &Value) -> Result<Value, Fail> {
                         // finishGlobalRouting, whose saveCongestion makes the router congested on
                         // CUGR's overflow alone (GRT-0115 below, after saveGuides).
                         vyges_grt::cugr::report_incremental_congestion(c, &mut log);
+                        // finishGlobalRouting with this call's -verbose: reportCongestion (GRT-0130),
+                        // computeWirelength (GRT-0018) and GRT-0014 over every route held.
+                        if opts.verbose {
+                            c.report_congestion(&mut log);
+                        }
+                        vyges_grt::finish::report_route_map(&cg.routes, cg.jumper_grid.grid.tile_size, vyges_grt::global_route::db_units(&db), opts.verbose, &mut log);
                         // finishGlobalRouting → saveGuides(every net): a net with a route is
                         // rewritten, the others keep what they have. It also writes the router
                         // (`grt_use_cugr`) and, through updateDbCongestion, the gcell grid.
