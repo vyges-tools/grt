@@ -140,6 +140,43 @@ impl InitCugrStages for InitCugrDb<'_> {
     }
 }
 
+/// `updateCriticality`'s per-terminal reads, for every terminal of the router's nets: an instance
+/// terminal's liberty port in the link libraries (the first holding its master) gives its
+/// capacitance (`LibertyPort::capacitance()`: the largest over transitions and min/max) and its
+/// drive resistance (`driveResistance()`); a port its SDC external pin load (the largest over
+/// transitions, max) and, driven by `set_driving_cell`, that cell port's drive resistance. A
+/// terminal with no liberty port is left out (it reads 0).
+fn pin_loads(db: &Db, opts: &RouteOptions, cugr: &Cugr) -> Res<std::collections::HashMap<String, (f32, f32)>> {
+    let mut out = std::collections::HashMap::new();
+    let Some(timing) = &opts.timing else { return Ok(out) };
+    let slices = opts.scenes.slices(timing);
+    let link: &[vyges_sta::liberty::Library] = slices.get(opts.scenes.link).copied().unwrap_or(&[]);
+    let cell = |name: &str| link.iter().find_map(|l| l.cells.get(name));
+    let env = opts.scenes.constraints.as_ref().and_then(|c| c.envs.first());
+    for n in &cugr.nets {
+        for iterm in db.net_iterms(&n.name) {
+            let Some((inst, term)) = iterm.rsplit_once('/') else { continue };
+            let Some(c) = cell(&db.inst_get_master(inst)) else { continue };
+            let Some(port) = c.port(term) else { continue };
+            let cap = port.capacitance.iter().flatten().fold(0.0f32, |m, &v| m.max(v));
+            out.insert(format!("I:{iterm}"), (cap, c.drive_resistance(term)));
+        }
+        for bterm in db.net_bterms(&n.name) {
+            let (mut cap, mut drive) = (0.0f32, 0.0f32);
+            if let Some(env) = env {
+                if let Some(pc) = env.port_pin_cap.get(&bterm) {
+                    cap = pc.iter().filter_map(|rf| rf[1]).fold(0.0f32, f32::max);
+                }
+                if let Some(d) = env.input_drive.get(&bterm) {
+                    drive = cell(&d.cell).map_or(0.0, |c| c.drive_resistance(&d.to_port));
+                }
+            }
+            out.insert(format!("B:{bterm}"), (cap, drive));
+        }
+    }
+    Ok(out)
+}
+
 /// `hasTiming` (OpenROAD #12450, in the b6cfa691 pin): a liberty library AND at least one clock in
 /// the constraints — a library alone no longer makes CUGR timing driven.
 pub fn has_timing(opts: &RouteOptions) -> bool {
@@ -254,13 +291,12 @@ fn net_ndr_costs(db: &Db, net: &str, num_layers: usize) -> Res<Vec<f64>> {
 }
 
 /// Each net's costs as `CUGR::init` leaves them, whichever command set CUGR up: its rule's
-/// factors (`computeNdrCosts`), the constant stage-1 slack, and its Steiner alpha. Returns the
-/// alphas and the slack.
+/// factors (`computeNdrCosts`), its Steiner alpha and the slack a fresh net holds. Returns the
+/// alphas and that slack.
 ///
-/// Upstream rule (`setInitialNetSlacks` / `updateCriticalNets`): slacks are set only with a
-/// non-zero critical-net percentage (forced to 0 without a liberty library). With no clock every
-/// net is unconstrained (`1e+30`, and none is ever demoted: the percentile threshold is `1e+30`
-/// too).
+/// Upstream rule (OpenROAD #12450, in the b6cfa691 pin): slacks are set only with timing (a
+/// liberty library and a clock, `setInitialNetSlacks` / `updateCriticalNets`); without it every
+/// net keeps the 0 a new `GRNet` starts with — no refresh ever runs.
 fn init_net_costs(ci: &mut CugrInit, db: &Db, opts: &RouteOptions) -> Res<(Vec<f32>, f32)> {
     let num_layers = ci.cugr.grid.num_layers;
     for n in &mut ci.cugr.nets {
@@ -268,15 +304,10 @@ fn init_net_costs(ci: &mut CugrInit, db: &Db, opts: &RouteOptions) -> Res<(Vec<f
         n.ndr_widths = net_ndr_widths(db, &n.name, num_layers)?;
         n.is_clock_sig = db.net_sigtype(&n.name) == "CLOCK";
     }
-    // The router's settings as the command left them: resistance-aware routing, the critical-net
-    // percentage (zeroed without a liberty library) and the res-aware one (15 unless given).
-    ci.cugr.resistance_aware = opts.resistance_aware;
-    // initCUGR: without a liberty library the router's member is 0 after GRT-0309's check.
-    ci.cugr.critical_nets_percentage = if opts.liberty.is_none() { 0.0 } else { opts.critical_nets_percentage };
     // initCUGR: `setVerbose(verbose_)` before `init`.
     ci.cugr.verbose = opts.verbose;
-    ci.cugr.res_aware_percentage = opts.res_aware_nets_percentage.unwrap_or(15.0);
-    let constant = if opts.liberty.is_none() || opts.critical_nets_percentage == 0.0 { 0.0 } else { 1.0e30f32 };
+    ci.cugr.has_timing = has_timing(opts);
+    let constant = 0.0f32;
     let mut alphas = Vec::with_capacity(ci.cugr.nets.len());
     for n in &mut ci.cugr.nets {
         n.slack = constant;
@@ -316,19 +347,18 @@ pub struct CugrRoute {
     pub log: Vec<crate::log::Msg>,
 }
 
-/// `CUGR::route(false)`: `initCUGR`, then stage 1, then — each only while congested nets remain —
-/// stage 3 (detours), stage 4 (maze), stage 5 (rip-up and re-route). Stage 2 (resistance-aware,
-/// `-resistance_aware` with critical nets) is refused.
+/// `CUGR::route(false)`: `initCUGR`, then stage 1, stage 2 (the critical nets, with timing), then
+/// — each only while congested nets remain — stage 3 (detours), stage 4 (maze), stage 5 (rip-up
+/// and re-route).
 pub fn route_cugr(db: &mut Db, opts: &RouteOptions, call: usize, stt: SteinerBuilder<'_>, trace: Option<&mut Vec<String>>) -> Res<CugrRoute> {
-    let timed = opts.liberty.is_some() && !opts.clock_sources.is_empty();
+    let timed = has_timing(opts);
     let oracle = opts.cugr_slacks.as_ref().map(|calls| calls.get(call));
-    // ⛔ CUGR reads the timer only with critical nets (`setInitialNetSlacks` and `updateNetSlacks`
-    // are both behind `critical_nets_percentage_ != 0`): without them a clock changes nothing.
-    // With no capture but the timer's inputs, stage 1's read (`setInitialNetSlacks`) is timed here,
-    // on the placement estimate's networks if the script made one, else on none (every net lumped
-    // at its pin caps).
-    // Later reads (after `updateNetSlacks` re-estimates on CUGR's routes) are not modelled yet.
-    let computed_stage1 = match (&opts.timing, oracle.is_none() && timed && opts.critical_nets_percentage != 0.0) {
+    // With timing (a liberty library and a clock: `hasTiming`, OpenROAD #12450) CUGR reads the
+    // timer at stage 1 (`setInitialNetSlacks`) and at every later refresh (`updateNetSlacks`).
+    // With no capture but the timer's inputs, stage 1's read is timed here, on the placement
+    // estimate's networks if the script made one, else on none (every net lumped at its pin
+    // caps); the later reads ask the timer itself on CUGR's routes ([`timer_slack_source`]).
+    let computed_stage1 = match (&opts.timing, oracle.is_none() && timed) {
         // After `estimate_parasitics -placement` stage 1 reads THOSE networks; otherwise none.
         (Some(timing), true) => {
             let nl = crate::timer::timer_netlist(db, opts);
@@ -348,25 +378,21 @@ pub fn route_cugr(db: &mut Db, opts: &RouteOptions, call: usize, stt: SteinerBui
         }
         _ => None,
     };
-    if timed && opts.critical_nets_percentage != 0.0 && oracle.is_none() && computed_stage1.is_none() {
+    if timed && oracle.is_none() && computed_stage1.is_none() {
         return Err("cugr: a clock with a liberty library — the critical-net slacks are not modelled".into());
     }
     let mut ci = init_cugr(db, opts)?;
     let (alphas, constant) = init_net_costs(&mut ci, db, opts)?;
-    // The timer's slack of every net at each updateNetSlacks — the refresh before stages 2 to 5
-    // with critical nets; the engine marks and demotes on them itself.
+    // The timer's slack of every net at each updateNetSlacks — the refresh before stages 2 to 5;
+    // the engine sets the criticalities and demotes on them itself.
     if let Some(Some(raw)) = opts.cugr_raw_slacks.as_ref().map(|calls| calls.get(call)) {
         if timed {
             ci.cugr.raw_slacks = Some(raw.clone());
         }
     }
-    // Without a clock (a liberty library, critical nets) every refresh reads the one constant.
-    if !timed && constant != 0.0 {
-        ci.cugr.constant_slack = Some(constant);
-    }
-    // With a clock the slacks are the timer's, refreshed and demoted before each later sort, and
-    // come from the capture — per sort, at the sort (`sort_net_indices`).
-    if timed && opts.critical_nets_percentage != 0.0 {
+    if timed {
+        // updateCriticality's pin caps and drive resistances, read once per critical net.
+        ci.cugr.pin_loads = pin_loads(db, opts, &ci.cugr)?;
         match (oracle, computed_stage1) {
             (Some(Some(sorts)), _) => ci.cugr.sort_slacks = Some(sorts.clone()),
             (_, Some(stage1)) => {
@@ -375,11 +401,6 @@ pub fn route_cugr(db: &mut Db, opts: &RouteOptions, call: usize, stt: SteinerBui
             }
             _ => return Err(format!("cugr: no captured slacks for CUGR call {call} — not modelled").into()),
         }
-    }
-    // Resistance-aware routing with critical nets (stage 2, the res-aware order) marks on the
-    // timer's slacks at each refresh: captured, or the timer's own.
-    if opts.resistance_aware && opts.critical_nets_percentage != 0.0 && ci.cugr.raw_slacks.is_none() && ci.cugr.slack_source.0.is_none() {
-        return Err("cugr: -resistance_aware with critical nets needs the timer's slacks at each refresh — not modelled without them".into());
     }
     // initCUGR's lines first, then (verbose) reportResources, then the stages'.
     let mut log = std::mem::take(&mut ci.log);
@@ -391,6 +412,12 @@ pub fn route_cugr(db: &mut Db, opts: &RouteOptions, call: usize, stt: SteinerBui
     // soft-NDR demotion resets its factors).
     if let Some(t) = trace.as_deref_mut() {
         t.extend(super::trace::model(&ci.cugr, ci.min_routing_layer, ci.max_routing_layer, ci.clock_nets.len()));
+        // initLayerRC's model, as the reference's VYGD instrumenter prints it.
+        let d = &ci.cugr.grid.delay;
+        for l in 0..d.res_per_dbu.len() {
+            t.push(format!("VYGD|layerrc|{l}|{:016x}|{:016x}|{:016x}", d.res_per_dbu[l].to_bits(), d.cap_per_dbu[l].to_bits(), d.via_res[l].to_bits()));
+        }
+        t.push(format!("VYGD|delaymodel|{:016x}|{:016x}|{:016x}|{:016x}|{:016x}|{:016x}", d.ref_cap_per_dbu.to_bits(), d.worst_res_per_dbu[0].to_bits(), d.worst_res_per_dbu[1].to_bits(), d.worst_cap_per_dbu[0].to_bits(), d.worst_cap_per_dbu[1].to_bits(), d.delay_norm.to_bits()));
     }
     // A computed stage-1 read has no later sort to give: a sort after `updateNetSlacks` (which
     // re-estimates on CUGR's routes) is refused, not an error.
@@ -404,11 +431,10 @@ pub fn route_cugr(db: &mut Db, opts: &RouteOptions, call: usize, stt: SteinerBui
     }
     let mut all: Vec<usize> = (0..ci.cugr.nets.len()).collect();
     ci.cugr.pattern_route(&mut all, &alphas, stt, &mut log, trace.as_deref_mut()).map_err(fail)?;
-    // Stage 2: the critical nets re-routed on real resistance (resistance-aware with critical nets
-    // only; not congestion-gated).
-    ci.cugr.pattern_route_res_aware(&alphas, stt, &mut log, trace.as_deref_mut()).map_err(fail)?;
-    // updateCongestedNets after stage 1 — the trace tags it stage 2 (patternRouteResAware sets its
-    // tag before returning).
+    // Stage 2: the nets with negative slack re-routed with the delay cost (timing and a delay
+    // model only; not congestion-gated), in stage 1's sorted order.
+    ci.cugr.pattern_route_critical(&all, &alphas, stt, &mut log, trace.as_deref_mut()).map_err(fail)?;
+    // updateCongestedNets after stage 2 — the trace tags it stage 2.
     let mut nets = ci.cugr.congested_nets(2, trace.as_deref_mut());
     ci.cugr.pattern_route_with_detours(&mut nets, &alphas, stt, &mut log, trace.as_deref_mut()).map_err(fail)?;
     let mut nets = ci.cugr.congested_nets(3, trace.as_deref_mut());

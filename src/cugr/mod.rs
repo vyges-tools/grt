@@ -49,8 +49,6 @@ pub struct Constants {
     pub target_detour_count: i32,
     pub via_multiplier: f64,
     pub maze_logistic_slope: f64,
-    pub resistance_min_net_length: i32,
-    pub resistance_weight: f64,
     /// `delay_weight` (OpenROAD #12450): the delay cost of one gcell of reference-layer wire
     /// driving another.
     pub delay_weight: f64,
@@ -70,8 +68,6 @@ impl Default for Constants {
             target_detour_count: 20,
             via_multiplier: 2.0,
             maze_logistic_slope: 0.5,
-            resistance_min_net_length: 3,
-            resistance_weight: 50.0,
             delay_weight: 3.0,
             congestion_gate_penalty: 4.0,
         }
@@ -131,24 +127,21 @@ pub struct Cugr {
     /// `incremental_candidates_`: during an incremental route, the nets it re-routes (its
     /// congested-set scans and RRR rounds are scoped to them).
     pub incremental_candidates: Option<Vec<usize>>,
-    /// `resistance_aware_`, `critical_nets_percentage_`, `res_aware_percentage_` (15 unless set).
-    pub resistance_aware: bool,
-    pub critical_nets_percentage: f32,
+    /// `hasTiming()` (OpenROAD #12450, in the b6cfa691 pin): a liberty library and at least one
+    /// clock. It gates stage 1's slacks, stage 2 and every later criticality refresh.
+    pub has_timing: bool,
+    /// Each terminal's liberty pin capacitance (F) and drive resistance (ohm), keyed `I:inst/term`
+    /// or `B:port` as the driver terminal is (a port's from its SDC load and drive); a terminal
+    /// with no liberty port is absent. Read once per net, when it first turns critical.
+    pub pin_loads: std::collections::HashMap<String, (f32, f32)>,
     /// `verbose_`: `initCUGR` sets it from the command's `-verbose` before `init`;
     /// `updateDirtyRoutesCugr` clears it.
     pub verbose: bool,
-    pub res_aware_percentage: f32,
     /// The timer's slack of every net at each `updateNetSlacks` (captured), and the calls made.
     /// With them the engine refreshes, marks and demotes itself; without, sorts after the first
     /// take the per-sort capture.
     pub raw_slacks: Option<Vec<std::collections::BTreeMap<String, f32>>>,
     pub raw_done: usize,
-    /// Without a clock the timer answers one slack for every net (unconstrained, `1e+30`): each
-    /// refresh then sets it — no capture needed.
-    pub constant_slack: Option<f32>,
-    /// `worst_slack_`, `worst_resistance_`, `worst_fanout_`, `worst_net_length_`: the res-aware
-    /// score's normalisers, as the last marking left them.
-    pub worst: (f32, f32, i32, i32),
     /// The timer itself, asked at each `updateNetSlacks` on the routes as they stand (instead of a
     /// capture).
     pub slack_source: SlackSource,
@@ -202,14 +195,6 @@ impl PartialEq for SlackSource {
 
 /// `kDemotedSlack`: a non-critical net's slack after demotion.
 pub const DEMOTED_SLACK: f32 = f32::MAX;
-
-/// `updateCriticalNets`' `extend_res_aware`: whether the refresh may mark more nets
-/// resistance-aware (the pattern stages) or only refreshes its score's inputs (the maze passes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResAwareSet {
-    Extend,
-    Keep,
-}
 
 /// `mazeRoute`'s `kAcceptTolerance`: a reroute that adds more overflow than float noise is rolled
 /// back (#11829).
@@ -282,39 +267,27 @@ pub enum StageError {
 }
 
 impl Cugr {
-    /// `sortNetIndices(nets, res_aware_order=false)`: a STABLE sort by `(slack, bbox half
-    /// perimeter)`, from index order. Where captured slacks are set, each listed net first takes
-    /// this sort's (the reference refreshes and demotes them before stages 3 and 4).
-    ///
-    /// With `res_aware_order` the key is the res-aware score instead (lower first), a stable sort.
-    /// With the timer's raw slacks captured, only the first sort takes the per-sort capture: later
-    /// sorts read the slacks the engine refreshed and demoted itself.
-    pub fn sort_net_indices(&mut self, indices: &mut [usize], res_aware_order: bool, stage: i32, trace: Option<&mut Vec<String>>) -> Result<(), StageError> {
+    /// `sortNetIndices(nets)`: a STABLE sort by `(slack, bbox half perimeter)`, from index order
+    /// (OpenROAD #12450 dropped the res-aware order). Where captured slacks are set, each listed
+    /// net first takes this sort's (the reference refreshes and demotes them before stages 3 and
+    /// 4). With the timer's raw slacks captured, only the first sort takes the per-sort capture:
+    /// later sorts read the slacks the engine refreshed and demoted itself.
+    pub fn sort_net_indices(&mut self, indices: &mut [usize], _stage: i32, _trace: Option<&mut Vec<String>>) -> Result<(), StageError> {
         self.take_sort_slacks(indices)?;
-        if res_aware_order {
-            let scores: Vec<f32> = (0..self.nets.len()).map(|k| self.res_aware_score(k)).collect();
-            indices.sort_by(|&a, &b| scores[a].partial_cmp(&scores[b]).unwrap_or(std::cmp::Ordering::Equal));
-            if let Some(t) = trace {
-                for (pos, &k) in indices.iter().enumerate() {
-                    t.push(format!("VYGC|rorder|{stage}|{pos}|{k}|{}|{:08x}", self.nets[k].name, scores[k].to_bits()));
-                }
-            }
-        } else {
-            self.sort_by_slack_then_hp(indices);
-        }
+        self.sort_by_slack_then_hp(indices);
         Ok(())
     }
 
     /// `sortForReroute` (stages 3 and 4, OpenROAD #12090): [`Self::sort_net_indices`] when the
-    /// res-aware order is on or the route is incremental, else [`Self::sort_reroute_indices`].
+    /// route is incremental, else [`Self::sort_reroute_indices`] (#12450 dropped the res-aware
+    /// branch).
     ///
     /// Upstream rule: incremental reroutes follow netlist edits, not congestion, and skip the
     /// demotion, so they keep the slack-then-size order. Either way the sort takes this sort's
     /// captured slacks first, as `sort_net_indices` does.
     pub fn sort_for_reroute(&mut self, indices: &mut [usize], stage: i32, trace: Option<&mut Vec<String>>) -> Result<(), StageError> {
-        let res_aware_order = self.res_aware_order();
-        if res_aware_order || self.incremental_candidates.is_some() {
-            return self.sort_net_indices(indices, res_aware_order, stage, trace);
+        if self.incremental_candidates.is_some() {
+            return self.sort_net_indices(indices, stage, trace);
         }
         self.take_sort_slacks(indices)?;
         self.sort_reroute_indices(indices);
@@ -359,62 +332,101 @@ impl Cugr {
         Ok(())
     }
 
-    /// Stages 3 to 5 sort in the res-aware order when resistance-aware routing has critical nets.
-    fn res_aware_order(&self) -> bool {
-        self.resistance_aware && self.critical_nets_percentage != 0.0
-    }
-
-    /// `getResAwareScore` (lower = more critical), in f32, left to right:
-    /// `slack/norm*4 − R/worstR*1 − pins/worstFanout*3 − len/worstLen*2`, `norm = max(|worst
-    /// slack|, 1e-9)`.
-    pub fn res_aware_score(&self, k: usize) -> f32 {
-        let n = &self.nets[k];
-        let (worst_slack, worst_resistance, worst_fanout, worst_length) = self.worst;
-        let slack_norm = worst_slack.abs().max(1e-9f32);
-        let slack_term = n.slack / slack_norm * 4.0f32;
-        let resistance_term = n.resistance / worst_resistance * 1.0f32;
-        let fanout_term = n.num_pins() as f32 / worst_fanout as f32 * 3.0f32;
-        let length_term = n.net_length as f32 / worst_length as f32 * 2.0f32;
-        slack_term - resistance_term - fanout_term - length_term
-    }
-
-    /// `updateCriticalNets`: every net's slack refreshed from the timer (`updateNetSlacks`, the
-    /// next captured call), the res-aware set marked on those real slacks, then — outside an
-    /// incremental route — every non-critical net demoted.
-    pub fn update_critical_nets(&mut self, stage: i32, set: ResAwareSet, mut trace: Option<&mut Vec<String>>) -> Result<(), StageError> {
+    /// `updateCriticalNets` (OpenROAD #12450, in the b6cfa691 pin): every net's slack refreshed
+    /// from the timer (`updateNetSlacks`, the next captured call), the criticalities updated on
+    /// those slacks, then — outside an incremental route — every net of criticality 0 demoted.
+    pub fn update_critical_nets(&mut self, stage: i32, mut trace: Option<&mut Vec<String>>) -> Result<(), StageError> {
         let refresh = self.take_slack_refresh();
         if let Some(t) = trace.as_deref_mut() {
             trace::slack_refresh(t, self.raw_done, &refresh);
         }
-        match (&self.raw_slacks, self.constant_slack) {
-            (Some(raw), _) => {
+        let incremental_worst = match &self.raw_slacks {
+            Some(raw) => {
                 let m = raw.get(self.raw_done).ok_or_else(|| StageError::Slacks(format!("no captured timer slacks for update {}", self.raw_done)))?;
                 for n in &mut self.nets {
                     n.slack = *m.get(&n.name).ok_or_else(|| StageError::Slacks(format!("net {} has no captured timer slack in update {}", n.name, self.raw_done)))?;
                 }
+                m.values().copied().fold(0.0f32, f32::min)
             }
-            (None, Some(constant)) => self.nets.iter_mut().for_each(|n| n.slack = constant),
-            (None, None) => {
+            None => {
                 let Some(src) = self.slack_source.0.clone() else { return Ok(()) };
                 let m = (src.borrow_mut())(self, &refresh).map_err(StageError::Slacks)?;
                 for n in &mut self.nets {
                     n.slack = *m.get(&n.name).ok_or_else(|| StageError::Slacks(format!("net {} is not in the timing netlist", n.name)))?;
                 }
+                m.values().copied().fold(0.0f32, f32::min)
+            }
+        };
+        self.raw_done += 1;
+        self.update_criticality(Some(incremental_worst), stage, trace.as_deref_mut());
+        if self.incremental_candidates.is_none() {
+            self.demote_non_critical_nets(stage, trace);
+        }
+        Ok(())
+    }
+
+    /// `updateCriticality` (OpenROAD #12450, in the b6cfa691 pin).
+    ///
+    /// Upstream rules: the worst slack starts at 0 and is the minimum over every net's slack — in
+    /// an incremental route the timer's worst slack instead (only the rerouted nets were
+    /// refreshed), passed as `timer_worst`. Then per net, in index order: a net keeps its peak
+    /// criticality; a CLOCK-typed net is 1; otherwise a negative slack raises it to
+    /// `min(1, slack / worst)` (f32). A net that is critical and has no pin caps yet takes them:
+    /// per instance terminal its liberty port's capacitance, the driver's drive resistance instead;
+    /// per port its SDC load, the driving port's SDC drive resistance instead (0 where none).
+    pub fn update_criticality(&mut self, timer_worst: Option<f32>, stage: i32, mut trace: Option<&mut Vec<String>>) {
+        let worst = match (self.incremental_candidates.is_some(), timer_worst) {
+            (true, Some(w)) => 0.0f32.min(w),
+            _ => self.nets.iter().fold(0.0f32, |w, n| w.min(n.slack)),
+        };
+        if let Some(t) = trace.as_deref_mut() {
+            t.push(format!("VYGD|worst|{stage}|{}|{:08x}", i32::from(self.incremental_candidates.is_some()), worst.to_bits()));
+        }
+        for n in &mut self.nets {
+            let mut criticality = n.criticality;
+            if n.is_clock_sig {
+                criticality = 1.0;
+            } else if n.slack < 0.0 {
+                criticality = criticality.max(1.0f32.min(n.slack / worst));
+            }
+            n.criticality = criticality;
+            if criticality > 0.0 && n.pin_caps.is_empty() {
+                let mut caps = vec![0.0f32; n.num_pins()];
+                for (pin, term) in n.pin_terms.iter().enumerate() {
+                    let Some(&(cap, drive)) = self.pin_loads.get(term) else { continue };
+                    if pin as i32 == n.driver_pin_index {
+                        n.driver_resistance = drive;
+                    } else {
+                        caps[pin] = cap;
+                    }
+                }
+                n.pin_caps = caps;
+            }
+            if let Some(t) = trace.as_deref_mut() {
+                let caps: String = n.pin_caps.iter().map(|c| format!("{:08x};", c.to_bits())).collect();
+                t.push(format!("VYGD|crit|{stage}|{}|{}|{:08x}|{:08x}|{:08x}|{}|{caps}", n.index, n.name, n.slack.to_bits(), n.criticality.to_bits(), n.driver_resistance.to_bits(), n.driver_pin_index));
             }
         }
-        self.raw_done += 1;
-        self.mark_res_aware_nets(stage, set, trace.as_deref_mut());
-        if self.incremental_candidates.is_none() {
-            let th = self.critical_slack_threshold();
-            if let Some(t) = trace {
-                t.push(format!("VYGC|dthr|{stage}|{:08x}", th.to_bits()));
-            }
-            for n in &mut self.nets {
-                if n.slack > th && !n.res_aware {
-                    n.slack = DEMOTED_SLACK;
+    }
+
+    /// `demoteNonCriticalNets` (OpenROAD #12450): every net of criticality 0 takes the demoted
+    /// slack, so the reroute sorts put it first.
+    fn demote_non_critical_nets(&mut self, _stage: i32, mut trace: Option<&mut Vec<String>>) {
+        for n in &mut self.nets {
+            if n.criticality == 0.0 {
+                n.slack = DEMOTED_SLACK;
+                if let Some(t) = trace.as_deref_mut() {
+                    t.push(format!("VYGD|demote|{}|{}", n.index, n.name));
                 }
             }
         }
+    }
+
+    /// `setInitialNetSlacks` (stage 1, with timing): every net's slack from the timer's first read
+    /// — the per-sort capture's or the computed stage-1 map — then the criticalities on them.
+    pub fn set_initial_net_slacks(&mut self, order: &[usize], trace: Option<&mut Vec<String>>) -> Result<(), StageError> {
+        self.take_sort_slacks(order)?;
+        self.update_criticality(None, 1, trace);
         Ok(())
     }
 
@@ -448,104 +460,22 @@ impl Cugr {
         self.parasitics_dirty_nets.extend_from_slice(nets);
     }
 
-    /// `criticalSlackThreshold`: every net's slack, stably sorted; the one at
-    /// `ceil(count * percentage / 100)` (f32), clamped to the last.
-    fn critical_slack_threshold(&self) -> f32 {
-        let mut slacks: Vec<f32> = self.nets.iter().map(|n| n.slack).collect();
-        if slacks.is_empty() {
-            return 0.0;
+    /// `patternRouteCritical` (stage 2, OpenROAD #12450): with timing and a delay model only. The
+    /// first routes are timed (`updateCriticalNets`); the nets of positive criticality, in the
+    /// given order, stably re-sorted by slack and size, are each ripped up and pattern-routed again
+    /// (no detours) with the delay cost on, then collected for the next refresh.
+    pub fn pattern_route_critical(&mut self, order: &[usize], alphas: &[f32], stt: pattern_route::SteinerBuilder<'_>, log: &mut dyn crate::log::Sink, mut trace: Option<&mut Vec<String>>) -> Result<(), StageError> {
+        if !self.has_timing || !self.grid.has_delay_model() {
+            return Ok(());
         }
-        slacks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let index = (slacks.len() as f32 * self.critical_nets_percentage / 100.0f32).ceil() as usize;
-        slacks[index.min(slacks.len() - 1)]
-    }
-
-    /// `markResAwareNets` — only with resistance-aware routing. The set only ever grows.
-    ///
-    /// Upstream rules: pass 1 over every net (the rerouted ones in an incremental route) sets its
-    /// resistance (the tree's, f64 → f32) and length (the tree's planar length, else the bounding
-    /// box's half perimeter); a net of under two pins, of length ≤ `resistance_min_net_length`,
-    /// or of positive slack (a CLOCK-typed net excepted) is skipped; the rest update the
-    /// normalisers (from 1, 1, 1 and `f32::MAX`) and become candidates. With
-    /// [`ResAwareSet::Keep`] (`extend_res_aware` false: the maze passes) that is all — nothing is
-    /// marked, clock and NDR nets included. Otherwise pass 2 marks a CLOCK or NDR candidate
-    /// outright, ranks the unmarked rest by `(score, index)` and marks the first
-    /// `ceil(count * res_aware_percentage / 100)` (f32) — every one in an incremental route.
-    fn mark_res_aware_nets(&mut self, stage: i32, set: ResAwareSet, mut trace: Option<&mut Vec<String>>) {
-        if !self.resistance_aware {
-            return;
-        }
-        let (mut worst_slack, mut worst_resistance, mut worst_fanout, mut worst_length) = (f32::MAX, 1.0f32, 1i32, 1i32);
-        let scope: Vec<usize> = match &self.incremental_candidates {
-            Some(c) => c.clone(),
-            None => (0..self.nets.len()).collect(),
-        };
-        let mut candidates = Vec::new();
-        for k in scope {
-            let resistance = self.grid.net_resistance(&self.design, self.nets[k].routing_tree.as_ref(), &self.nets[k].ndr_widths) as f32;
-            let length = if self.nets[k].routing_tree.is_some() { GridGraph::tree_length(self.nets[k].routing_tree.as_ref()) } else { self.nets[k].bounding_box.hp() };
-            let min_length = self.constants.resistance_min_net_length;
-            let n = &mut self.nets[k];
-            n.resistance = resistance;
-            n.net_length = length;
-            let is_positive_slack = n.slack > 0.0 && !n.is_clock_sig;
-            let is_short = n.net_length <= min_length;
-            let skip = n.num_pins() < 2 || is_short || is_positive_slack;
-            if let Some(t) = trace.as_deref_mut() {
-                t.push(format!("VYGC|ranet|{stage}|{}|{:08x}|{}|{:08x}|{}|{}", n.name, n.resistance.to_bits(), n.net_length, n.slack.to_bits(), n.num_pins(), i32::from(skip)));
-            }
-            if skip {
-                continue;
-            }
-            worst_resistance = worst_resistance.max(n.resistance);
-            worst_fanout = worst_fanout.max(n.num_pins() as i32);
-            worst_length = worst_length.max(n.net_length);
-            worst_slack = worst_slack.min(n.slack);
-            candidates.push(k);
-        }
-        self.worst = (worst_slack, worst_resistance, worst_fanout, worst_length);
-        if set == ResAwareSet::Keep {
-            return;
-        }
-        // Pass 2: an eligible clock or NDR net is marked outright; the others not marked yet are
-        // ranked.
-        let mut scored: Vec<(usize, f32)> = Vec::new();
-        for k in candidates {
-            if self.nets[k].is_clock_sig || self.nets[k].has_ndr() {
-                self.nets[k].res_aware = true;
-            } else if !self.nets[k].res_aware {
-                scored.push((k, self.res_aware_score(k)));
-            }
-        }
-        scored.sort_by(|a, b| (a.1, a.0).partial_cmp(&(b.1, b.0)).unwrap_or(std::cmp::Ordering::Equal));
+        self.update_critical_nets(2, trace.as_deref_mut())?;
+        let mut nets: Vec<usize> = order.iter().copied().filter(|&k| self.nets[k].criticality > 0.0).collect();
+        self.sort_net_indices(&mut nets, 2, trace.as_deref_mut())?;
         if let Some(t) = trace.as_deref_mut() {
-            t.push(format!("VYGC|raworst|{stage}|{:08x}|{:08x}|{worst_fanout}|{worst_length}", worst_slack.to_bits(), worst_resistance.to_bits()));
-            for (i, &(k, score)) in scored.iter().enumerate() {
-                t.push(format!("VYGC|rascore|{stage}|{i}|{}|{:08x}", self.nets[k].name, score.to_bits()));
+            for (pos, &k) in nets.iter().enumerate() {
+                t.push(format!("VYGD|critorder|{pos}|{k}|{}", self.nets[k].name));
             }
         }
-        let count = if self.incremental_candidates.is_some() { scored.len() } else { (scored.len() as f32 * self.res_aware_percentage / 100.0f32).ceil() as usize };
-        for &(k, _) in scored.iter().take(count) {
-            self.nets[k].res_aware = true;
-        }
-        if let Some(t) = trace {
-            t.push(format!("VYGC|racount|{stage}|{count}|{}", scored.len()));
-        }
-    }
-
-    /// `patternRouteResAware` (stage 2), with resistance-aware routing and critical nets only: the
-    /// critical nets updated and marked on the stage-1 trees, then every marked net — in the
-    /// res-aware order — ripped up and pattern-routed again (no detours), its res-aware costs on.
-    pub fn pattern_route_res_aware(&mut self, alphas: &[f32], stt: pattern_route::SteinerBuilder<'_>, log: &mut dyn crate::log::Sink, mut trace: Option<&mut Vec<String>>) -> Result<(), StageError> {
-        if !self.res_aware_order() {
-            return Ok(());
-        }
-        self.update_critical_nets(2, ResAwareSet::Extend, trace.as_deref_mut())?;
-        let mut nets: Vec<usize> = (0..self.nets.len()).filter(|&k| self.nets[k].res_aware).collect();
-        if nets.is_empty() {
-            return Ok(());
-        }
-        self.sort_net_indices(&mut nets, true, 2, trace.as_deref_mut())?;
         for &k in nets.iter() {
             if self.nets[k].num_pins() < 2 {
                 continue;
@@ -582,7 +512,14 @@ impl Cugr {
     /// ⚠️ The list is sorted IN PLACE, as upstream's is: an incremental route hands the sorted
     /// list on to stages 3 and 4.
     pub fn pattern_route(&mut self, order: &mut [usize], alphas: &[f32], stt: pattern_route::SteinerBuilder<'_>, log: &mut dyn crate::log::Sink, mut trace: Option<&mut Vec<String>>) -> Result<(), StageError> {
-        self.sort_net_indices(order, false, 1, None)?;
+        // setInitialNetSlacks (with timing): the slacks and criticalities stage 1 routes on. The
+        // sort below then reads them (its own capture taken already).
+        if self.has_timing {
+            self.set_initial_net_slacks(order, trace.as_deref_mut())?;
+            self.sort_by_slack_then_hp(order);
+        } else {
+            self.sort_net_indices(order, 1, None)?;
+        }
         if let Some(t) = trace.as_deref_mut() {
             trace::order(t, self, order, 1);
         }
@@ -636,8 +573,8 @@ impl Cugr {
         if nets.is_empty() {
             return Ok(());
         }
-        if self.critical_nets_percentage != 0.0 {
-            self.update_critical_nets(3, ResAwareSet::Extend, trace.as_deref_mut())?;
+        if self.has_timing {
+            self.update_critical_nets(3, trace.as_deref_mut())?;
         }
         let view = self.grid.extract_congestion_view();
         if let Some(t) = trace.as_deref_mut() {
@@ -686,9 +623,8 @@ impl Cugr {
             return Ok(0.0);
         }
         // The relief's passes skip the slack refresh, which would re-time each one.
-        if self.critical_nets_percentage != 0.0 && options.refresh_critical {
-            // Maze passes keep the resistance-aware set the pattern stages chose.
-            self.update_critical_nets(stage, ResAwareSet::Keep, trace.as_deref_mut())?;
+        if self.has_timing && options.refresh_critical {
+            self.update_critical_nets(stage, trace.as_deref_mut())?;
         }
         let mut view: grid_graph::View<f64> = Vec::new();
         self.grid.extract_wire_cost_view(&mut view, &[], &self.constants, self.cost_multiplier);
@@ -1230,7 +1166,7 @@ pub fn init(facts: &DesignFacts, driver_terms: &[String], min_routing_layer: i32
         .map(|n| GrNet::new(n, &driver_terms[n.facts_index], &grid))
         .collect::<Result<Vec<_>, _>>()
         .map_err(InitError::Grid)?;
-    Ok(Cugr { constants, design, grid, nets, cost_multiplier: 1.0, sort_slacks: None, sorts_done: 0, incremental_candidates: None, resistance_aware: false, critical_nets_percentage: 0.0, verbose: false, res_aware_percentage: 15.0, raw_slacks: None, raw_done: 0, constant_slack: None, worst: (1.0, 1.0, 1, 1), slack_source: SlackSource::default(), full_slack_update_done: false, parasitics_dirty_nets: Vec::new(), overflow_baseline: Vec::new(), relief_kept: None })
+    Ok(Cugr { constants, design, grid, nets, cost_multiplier: 1.0, sort_slacks: None, sorts_done: 0, incremental_candidates: None, has_timing: false, pin_loads: std::collections::HashMap::new(), verbose: false, raw_slacks: None, raw_done: 0, slack_source: SlackSource::default(), full_slack_update_done: false, parasitics_dirty_nets: Vec::new(), overflow_baseline: Vec::new(), relief_kept: None })
 }
 
 #[cfg(test)]
@@ -1443,9 +1379,10 @@ mod tests {
             soft_ndr: false,
             adopted: false,
             ndr_widths: Vec::new(),
-            res_aware: false,
-            resistance: 0.0,
-            net_length: 0,
+            criticality: 0.0,
+            pin_caps: Vec::new(),
+            driver_resistance: 0.0,
+            pin_terms: Vec::new(),
             is_clock_sig: false,
             odb_aps: Vec::new(),
             odb_ap_choices: Vec::new(),
@@ -1626,22 +1563,6 @@ mod tests {
         n
     }
 
-    // Upstream rules (`markResAwareNets`): a CLOCK-typed net is eligible even with a positive
-    // slack, and eligible CLOCK nets are marked outright; ranked candidates that tie on score go
-    // by index. Every clock net of the stage-2 corpus has a negative slack, and no two candidates
-    // tie.
-    #[test]
-    fn marking_takes_positive_clocks_and_breaks_ties_by_index() {
-        let mut c = router();
-        c.resistance_aware = true;
-        c.res_aware_percentage = 50.0;
-        let mut clock = critical_candidate(1.0);
-        clock.is_clock_sig = true;
-        c.nets = vec![critical_candidate(-1.0), critical_candidate(-1.0), clock];
-        c.mark_res_aware_nets(2, ResAwareSet::Extend, None);
-        assert!(c.nets[2].res_aware, "a positive-slack CLOCK net is still marked");
-        assert!(c.nets[0].res_aware && !c.nets[1].res_aware, "a tie goes to the lower index: ceil(2 * 50%) = 1");
-    }
 
     // Upstream rules (CUGR `updateNetSlacks`, `collectReroutedNets`, `refreshDirtyParasitics`): a
     // route's FIRST refresh is the full estimate and empties the dirty list; every later one
@@ -1682,10 +1603,50 @@ mod tests {
             Ok(cu.nets.iter().map(|n| (n.name.clone(), -1.0)).collect())
         };
         c.slack_source = SlackSource(Some(std::rc::Rc::new(std::cell::RefCell::new(read))));
-        c.update_critical_nets(2, ResAwareSet::Extend, None).unwrap();
+        c.update_critical_nets(2, None).unwrap();
         c.collect_rerouted_nets(&[1], 2, None);
-        c.update_critical_nets(3, ResAwareSet::Extend, None).unwrap();
+        c.update_critical_nets(3, None).unwrap();
         assert_eq!(*asked.borrow(), vec![SlackRefresh::Full, SlackRefresh::Rerouted(vec![1])]);
+    }
+
+    // Upstream rules (CUGR::updateCriticality and demoteNonCriticalNets, OpenROAD #12450): the worst
+    // slack is the minimum over every net's and 0; a negative slack sets min(1, slack / worst),
+    // a CLOCK-typed net is 1 whatever its slack, a net never loses its peak; a critical net reads
+    // its pin caps once (the driver's drive resistance, the sinks' capacitances; a terminal with
+    // no liberty port keeps 0); then every net of criticality 0 is demoted.
+    #[test]
+    fn criticality_is_the_slack_over_the_worst_and_keeps_its_peak() {
+        let mut c = router();
+        c.nets = vec![critical_candidate(-1.0), critical_candidate(-4.0), critical_candidate(2.0), critical_candidate(3.0)];
+        for (k, n) in c.nets.iter_mut().enumerate() {
+            n.index = k;
+            n.name = format!("n{k}");
+            n.pin_terms = vec![format!("I:u{k}/Z"), format!("I:v{k}/A")];
+            n.pin_access_points = vec![Vec::new(); 2];
+            n.driver_pin_index = 0;
+        }
+        c.nets[3].is_clock_sig = true;
+        c.pin_loads.insert("I:u0/Z".into(), (9e-15, 120.0));
+        c.pin_loads.insert("I:v0/A".into(), (2e-15, 80.0));
+        let reads = std::rc::Rc::new(std::cell::RefCell::new(vec![[-1.0f32, -4.0, 2.0, 3.0], [1.0, -2.0, 2.0, 3.0]]));
+        let r = reads.clone();
+        let read = move |cu: &Cugr, _: &SlackRefresh| -> Result<std::collections::BTreeMap<String, f32>, String> {
+            let v = r.borrow_mut().remove(0);
+            Ok(cu.nets.iter().zip(v).map(|(n, s)| (n.name.clone(), s)).collect())
+        };
+        c.slack_source = SlackSource(Some(std::rc::Rc::new(std::cell::RefCell::new(read))));
+        c.update_critical_nets(2, None).unwrap();
+        let crit: Vec<f32> = c.nets.iter().map(|n| n.criticality).collect();
+        assert_eq!(crit, vec![0.25, 1.0, 0.0, 1.0]);
+        assert_eq!((c.nets[0].driver_resistance, c.nets[0].pin_caps.clone()), (120.0, vec![0.0, 2e-15]), "the driver gives R, the sink its cap");
+        assert_eq!(c.nets[1].pin_caps, vec![0.0, 0.0], "no liberty port: 0, but read");
+        assert!(c.nets[2].pin_caps.is_empty(), "a net never critical reads none");
+        assert_eq!(c.nets[2].slack, DEMOTED_SLACK, "criticality 0 is demoted");
+        assert_eq!(c.nets[0].slack, -1.0);
+        // The second read: net 0's slack turned positive and net 1 is now the worst at -2.
+        c.update_critical_nets(3, None).unwrap();
+        let crit: Vec<f32> = c.nets.iter().map(|n| n.criticality).collect();
+        assert_eq!(crit, vec![0.25, 1.0, 0.0, 1.0], "each keeps its peak");
     }
 
     // Upstream rule (`mazeRoute`, #11829): the accept test is `delta <= kAcceptTolerance` (1e-9)
@@ -1756,23 +1717,6 @@ mod tests {
     }
 
 
-    // Upstream rule (`markResAwareNets(nets, extend_res_aware = false)`, the maze passes' refresh):
-    // pass 1 refreshes resistance, length and the normalisers, then the call returns — no net is
-    // marked, not even an eligible CLOCK net, which the pattern stages' call would mark outright.
-    #[test]
-    fn a_maze_refresh_keeps_the_res_aware_set() {
-        let mut c = router();
-        c.resistance_aware = true;
-        c.res_aware_percentage = 100.0;
-        c.nets = vec![critical_candidate(-1.0), critical_candidate(-2.0)];
-        c.nets[0].is_clock_sig = true;
-        c.mark_res_aware_nets(4, ResAwareSet::Keep, None);
-        assert!(c.nets.iter().all(|n| !n.res_aware));
-        assert_eq!(c.nets[0].net_length, 4);
-        assert_eq!(c.worst.0, -2.0);
-        c.mark_res_aware_nets(3, ResAwareSet::Extend, None);
-        assert!(c.nets.iter().all(|n| n.res_aware));
-    }
 
 
     // Upstream rule (`updateWireCostView`, checked by its `verify_view` debug mode): the view is

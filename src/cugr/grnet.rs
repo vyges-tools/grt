@@ -41,11 +41,18 @@ pub struct GrNet {
     pub adopted: bool,
     /// `ndr_widths_`: the NDR rule's wire width per layer (0: the layer's), empty without a rule.
     pub ndr_widths: Vec<i32>,
-    /// `is_res_aware_`, `resistance_`, `net_length_` — stage 2's marking.
-    pub res_aware: bool,
-    pub resistance: f32,
-    pub net_length: i32,
-    /// The database net's signal type is CLOCK (`markResAwareNets` asks it, leaf clocks included).
+    /// `criticality_` (OpenROAD #12450): in [0, 1], the weight of the delay term of the routing
+    /// cost; 0 routes for length alone. A net keeps its peak.
+    pub criticality: f32,
+    /// `pin_caps_`: per pin the sink's input capacitance (F), 0 for the driver; empty until the
+    /// net first turns critical.
+    pub pin_caps: Vec<f32>,
+    /// `driver_res_`: the driver pin's drive resistance (ohm); 0 for an unknown cell.
+    pub driver_resistance: f32,
+    /// Per pin, its terminal as the driver terminal is named (`I:inst/term`, `B:port`): the key
+    /// the pin caps are read by.
+    pub pin_terms: Vec<String>,
+    /// The database net's signal type is CLOCK (`updateCriticality` asks it, leaf clocks included).
     pub is_clock_sig: bool,
     /// Per pin, the detailed router's access points (`x, y, routing level`, absolute DBU).
     pub odb_aps: Vec<Vec<(i32, i32, i32)>>,
@@ -93,6 +100,7 @@ impl GrNet {
     pub fn new(net: &CugrNet, driver_term: &str, grid: &GridGraph) -> Result<GrNet, GridError> {
         let mut pin_access_points = vec![Vec::new(); net.pins.len()];
         let mut driver_pin_index = -1;
+        let mut pin_terms = vec![String::new(); net.pins.len()];
         for pin in &net.pins {
             let mut included = HashSet::new();
             for shape in &pin.shapes {
@@ -112,6 +120,7 @@ impl GrNet {
             if term == driver_term {
                 driver_pin_index = pin.index as i32;
             }
+            pin_terms[pin.index] = term;
         }
         // Upstream rule (GRNet ctor, #12254): each port (in index order) covered by an instance
         // terminal's metal maps to the FIRST pin (index order) that is that terminal.
@@ -143,9 +152,10 @@ impl GrNet {
             soft_ndr: false,
             adopted: false,
             ndr_widths: Vec::new(),
-            res_aware: false,
-            resistance: 0.0,
-            net_length: 0,
+            criticality: 0.0,
+            pin_caps: Vec::new(),
+            driver_resistance: 0.0,
+            pin_terms,
             is_clock_sig: false,
             odb_aps: net.pins.iter().map(|p| p.access_points.clone()).collect(),
             odb_ap_choices: Vec::new(),
