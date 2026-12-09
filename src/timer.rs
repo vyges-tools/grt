@@ -578,7 +578,11 @@ fn full_scene_slacks(t: &mut SceneTimers<'_>, par: &HashMap<String, NetParasitic
         if let Some(w) = worst.as_deref_mut() {
             for v in 0..s.paths.len() {
                 if s.is_endpoint(v) {
-                    *w = w.min(s.wns_slack(v, true));
+                    let e = s.wns_slack(v, true);
+                    if stats_on {
+                        crate::dbg::line(crate::dbg::TIMER_STATS, format!("scene {k} endpoint {} {e:e} {:08x}", t.graphs[k].vname(v), e.to_bits()));
+                    }
+                    *w = w.min(e);
                 }
             }
         }

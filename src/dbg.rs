@@ -13,7 +13,8 @@ use vyges_events::Severity;
 /// The tool name every grt stage and debug line carries.
 pub const TOOL: &str = "grt";
 
-/// Each slack read's timer, per scene: graph sizes and path storage (count, capacity, bytes).
+/// Each slack read's timer, per scene: graph sizes and path storage (count, capacity, bytes); on a
+/// read that takes the worst slack, every endpoint's own slack.
 pub const TIMER_STATS: &str = "vy_timer_stats";
 /// Each dirty net's pins as the incremental router compares them, one line per net.
 pub const INCR_PINS: &str = "vy_incr_pins";
