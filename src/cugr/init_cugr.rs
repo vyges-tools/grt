@@ -23,9 +23,6 @@ pub trait InitCugrStages {
     fn find_clock_nets(&mut self);
     /// `reportNetDegree` (GRT-0001/0002, verbose) over the admitted nets.
     fn report_net_degree(&mut self);
-    /// The inline block after it: no liberty library and a critical-nets percentage → GRT-0309,
-    /// and the percentage is set to 0.
-    fn check_timing_available(&mut self);
     /// `cugr_->init`.
     fn cugr_init(&mut self) -> Res<()>;
 }
@@ -41,7 +38,6 @@ pub fn init_cugr_sequence<S: InitCugrStages + ?Sized>(s: &mut S) -> Res<()> {
     s.init_nets()?;
     s.find_clock_nets();
     s.report_net_degree();
-    s.check_timing_available();
     s.cugr_init()
 }
 
@@ -84,26 +80,25 @@ mod tests {
         fn report_net_degree(&mut self) {
             self.calls.push("reportNetDegree");
         }
-        fn check_timing_available(&mut self) {
-            self.calls.push("GRT-0309 check");
-        }
         fn cugr_init(&mut self) -> Res<()> {
             self.call("cugr_->init")
         }
     }
 
-    /// `initCUGR` at 4155ac3 calls, in this order: initRoutingGrid, computeUserGlobalAdjustments,
-    /// reportMacrosAndBlockages, initNets(true), findClockNets, reportNetDegree, the GRT-0309
-    /// timing check, `cugr_->init`. The order IS the rule: each stage's report lands in the log
+    /// `initCUGR` at the b6cfa691 pin calls, in this order: initRoutingGrid,
+    /// computeUserGlobalAdjustments, reportMacrosAndBlockages, initNets(true), findClockNets,
+    /// reportNetDegree, `cugr_->init`. The order IS the rule: each stage's report lands in the log
     /// where the stage runs, so GRT-0020..0023/0088 precede GRT-0003/0004, which precede GRT-0019
-    /// and GRT-0280/0281, then GRT-0001/0002, then GRT-0309. A stage that fails stops the rest.
+    /// and GRT-0280/0281, then GRT-0001/0002. The GRT-0309 timing check that sat before
+    /// `cugr_->init` is gone (OpenROAD #12450: CUGR is timing driven whenever timing is available,
+    /// so it warns of nothing). A stage that fails stops the rest.
     #[test]
     fn init_cugr_calls_its_stages_in_the_reference_order() {
         let mut s = StageSpy { calls: Vec::new(), fail_at: None };
         init_cugr_sequence(&mut s).expect("no stage fails");
         assert_eq!(
             s.calls,
-            ["initRoutingGrid", "computeUserGlobalAdjustments", "reportMacrosAndBlockages", "initNets", "findClockNets", "reportNetDegree", "GRT-0309 check", "cugr_->init"]
+            ["initRoutingGrid", "computeUserGlobalAdjustments", "reportMacrosAndBlockages", "initNets", "findClockNets", "reportNetDegree", "cugr_->init"]
         );
         let mut s = StageSpy { calls: Vec::new(), fail_at: Some("reportMacrosAndBlockages") };
         assert!(init_cugr_sequence(&mut s).is_err());

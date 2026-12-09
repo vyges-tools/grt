@@ -92,7 +92,7 @@ fn the_global_adjustment_percentage_is_a_float_product() {
 }
 
 /// ⛔ With no Liberty, GRT-0300 fires EVERY call, even when the percentage is already 0 — it does
-/// not check first (the CUGR path's GRT-0309 does).
+/// not check first (the CUGR path's GRT-0309 did, until OpenROAD #12450 removed it).
 #[test]
 fn grt_0300_fires_even_when_the_percentage_is_already_zero() {
     let o = SetupOptions {

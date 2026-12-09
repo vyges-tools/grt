@@ -25,7 +25,7 @@ pub struct CugrInit {
     pub max_routing_layer: i32,
     pub clock_nets: BTreeSet<String>,
     /// `initCUGR`'s lines, in its order: the grid, track, macro/blockage, clock-net and degree
-    /// reports (verbose), the net-discovery messages and GRT-0309.
+    /// reports (verbose) and the net-discovery messages (GRT-0309 is gone since OpenROAD #12450).
     pub log: Vec<crate::log::Msg>,
 }
 
@@ -123,13 +123,6 @@ impl InitCugrStages for InitCugrDb<'_> {
             })
             .collect();
         crate::netlist::report_net_degree(&degrees, self.opts.verbose, &mut self.log);
-    }
-
-    fn check_timing_available(&mut self) {
-        if self.opts.liberty.is_none() && self.opts.critical_nets_percentage != 0.0 {
-            let sink: &mut dyn crate::log::Sink = &mut self.log;
-            sink.warn("GRT", 309, "Timing is not available, setting critical nets percentage to 0.");
-        }
     }
 
     fn cugr_init(&mut self) -> Res<()> {
