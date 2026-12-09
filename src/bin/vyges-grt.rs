@@ -42,7 +42,8 @@ JOB (JSON):
     { \"cmd\": \"nets_to_route\", \"patterns\": [..] }                        (Tcl globs)
     { \"cmd\": \"global_route\", \"verbose\": b, \"allow_congestion\": b, \"grid_origin\": [x, y],
       \"skip_large_fanout\": n, \"congestion_iterations\": n, \"critical_nets_percentage\": f,
-      \"resistance_aware\": b, \"res_aware_nets_percentage\": f, \"use_cugr\": b }
+      \"resistance_aware\": b, \"res_aware_nets_percentage\": f, \"use_cugr\": b,
+      \"congestion_only\": b }  (congestion_only: GRT-0344 / GRT-0340 checked, the estimate refused)
       (use_cugr: CUGR — its model and every stage written to the file $VYGC_OUT names, or with
        VYGES_DEBUG=grt:vy_cugr_trace=1 to VYGES_DEBUG_DIR/grt/cugr.vygc)
     { \"cmd\": \"create_clock\", \"ports\": [..], \"name\": s, \"period\": f, \"waveform\": [r, f] }  (user units: the slacks are timed)
@@ -1635,6 +1636,7 @@ fn run(job: &Value) -> Result<Value, Fail> {
                 opts.nets_to_route = Some(pats.iter().flat_map(|p| names.iter().filter(|n| glob(p, n)).cloned().collect::<Vec<_>>()).collect());
             }
             "global_route" => {
+                congestion_only_check(step)?;
                 opts.verbose = step["verbose"].as_bool().unwrap_or(false);
                 opts.allow_congestion = step["allow_congestion"].as_bool().unwrap_or(false);
                 if let Some([x, y]) = step["grid_origin"].as_array().map(Vec::as_slice) {
@@ -2595,6 +2597,23 @@ fn placement_networks(db: &Db, rc: &mut vyges_est::rc::Rc, opts: &RouteOptions) 
     Ok(Some(out))
 }
 
+/// `global_route -congestion_only` (OpenROAD #12441, in the b6cfa691 pin). The Tcl refuses it with
+/// an incremental bracket (GRT-0344, the conflicting flags joined by `, `); `globalRoute` refuses it
+/// with CUGR (GRT-0340). Otherwise the 2D estimate it stops at (FastRoute's run up to the first
+/// L-route rip-up, then the 2D overflow and GRT-0341) is NOT modelled here: refused by name.
+fn congestion_only_check(step: &Value) -> Result<(), Fail> {
+    if step["congestion_only"].as_bool() != Some(true) {
+        return Ok(());
+    }
+    if let Some(which) = step["incremental"].as_str() {
+        return Err(Fail::Error(format!("[ERROR GRT-0344] -congestion_only cannot be used with -{which}_incremental.")));
+    }
+    if step["use_cugr"].as_bool() == Some(true) {
+        return Err(Fail::Error("[ERROR GRT-0340] -congestion_only routes with FastRoute, not CUGR.".into()));
+    }
+    Err(Fail::Refused("global_route -congestion_only (the 2D congestion estimate) is not modelled".into()))
+}
+
 /// `GlobalRouter::endIncremental`'s first check: an `-end_incremental` with no `-start_incremental`
 /// before it is the reference's error GRT-1255 (OpenROAD #12417, in the b6cfa691 pin; it crashed
 /// before), not a refusal.
@@ -2604,6 +2623,24 @@ fn end_incremental_bracket(incremental: &mut Option<vyges_grt::callbacks::DirtyN
 
 #[cfg(test)]
 mod tests {
+    // Upstream rules (OpenROAD #12441): `-congestion_only` with an incremental bracket is the
+    // Tcl's GRT-0344, with CUGR `globalRoute`'s GRT-0340; alone it is refused by name (the 2D
+    // estimate is not modelled); without it nothing changes.
+    #[test]
+    fn congestion_only_is_checked_then_refused() {
+        use serde_json::json;
+        assert!(super::congestion_only_check(&json!({"cmd": "global_route"})).is_ok());
+        match super::congestion_only_check(&json!({"congestion_only": true, "incremental": "start"})) {
+            Err(super::Fail::Error(m)) => assert_eq!(m, "[ERROR GRT-0344] -congestion_only cannot be used with -start_incremental."),
+            _ => panic!("GRT-0344"),
+        }
+        match super::congestion_only_check(&json!({"congestion_only": true, "use_cugr": true})) {
+            Err(super::Fail::Error(m)) => assert_eq!(m, "[ERROR GRT-0340] -congestion_only routes with FastRoute, not CUGR."),
+            _ => panic!("GRT-0340"),
+        }
+        assert!(matches!(super::congestion_only_check(&json!({"congestion_only": true})), Err(super::Fail::Refused(_))));
+    }
+
     // Upstream rule (`endIncremental`, OpenROAD #12417): no started bracket is GRT-1255, an error
     // with the reference's text (upstream test incremental_end_without_start).
     #[test]

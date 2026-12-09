@@ -27,7 +27,8 @@ JOB (JSON):
     { "cmd": "nets_to_route", "patterns": [..] }                        (Tcl globs)
     { "cmd": "global_route", "verbose": b, "allow_congestion": b, "grid_origin": [x, y],
       "skip_large_fanout": n, "congestion_iterations": n, "critical_nets_percentage": f,
-      "resistance_aware": b, "res_aware_nets_percentage": f, "use_cugr": b }
+      "resistance_aware": b, "res_aware_nets_percentage": f, "use_cugr": b,
+      "congestion_only": b }  (congestion_only: GRT-0344 / GRT-0340 checked, the estimate refused)
       (use_cugr: CUGR — its model and every stage written to the file $VYGC_OUT names, or with
        VYGES_DEBUG=grt:vy_cugr_trace=1 to VYGES_DEBUG_DIR/grt/cugr.vygc)
     { "cmd": "create_clock", "ports": [..], "name": s, "period": f, "waveform": [r, f] }  (user units: the slacks are timed)
