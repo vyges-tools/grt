@@ -1750,8 +1750,12 @@ fn run(job: &Value) -> Result<Value, Fail> {
                     // initCUGR's and the stages' lines precede saveGuides'.
                     (&mut log as &mut dyn vyges_grt::log::Sink).replay(r.log.clone());
                     let g = vyges_grt::cugr::route::cugr_guides(&mut db, &opts, &r.init.cugr, &r.init.clock_nets, &r.alphas, r.slack).map_err(|e| classify(e.to_string()))?;
-                    // finishGlobalRouting, before saveGuides: computeWirelength (GRT-0018) and GRT-0014
-                    // over routes_ (CUGR's routes and addRemainingGuides'), when verbose.
+                    // finishGlobalRouting, before saveGuides: reportCongestion (GRT-0130), then
+                    // computeWirelength (GRT-0018) and GRT-0014 over routes_ (CUGR's routes and
+                    // addRemainingGuides'), when verbose.
+                    if opts.verbose {
+                        r.init.cugr.report_congestion(&mut log);
+                    }
                     vyges_grt::finish::report_route_map(&g.routes, g.jumper_grid.grid.tile_size, vyges_grt::global_route::db_units(&db), opts.verbose, &mut log);
                     // saveGuides replaces the guides of every net it routes; the others keep theirs.
                     for ng in &g.guides {

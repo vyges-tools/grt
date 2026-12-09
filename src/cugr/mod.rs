@@ -894,6 +894,115 @@ pub fn report_rrr_stopped(i: i32, log: &mut dyn crate::log::Sink) {
     log.info("GRT", 124, format!("Iterative RRR stopped after iteration {i}: the last {RRR_MAX_STAGNANT_PASSES} iterations each removed less than {RRR_MIN_PASS_IMPROVEMENT:.0} track of overflow."));
 }
 
+/// One layer's line of the CUGR congestion report (GRT-0130).
+#[derive(Debug, Clone, Default)]
+struct CongestionRow {
+    name: String,
+    dir: &'static str,
+    resource: f64,
+    wire: f64,
+    via: f64,
+    demand: f64,
+    wire_overflow: f64,
+    via_overflow: f64,
+    max_edge_overflow: f64,
+}
+
+impl Cugr {
+    /// `CUGR::reportCongestion` (GRT-0130), the verbose congestion table `finishGlobalRouting`
+    /// writes for a CUGR route.
+    ///
+    /// Upstream rules: the via-stub share of each edge's demand is every routed net's via-column
+    /// pads (`accumulateViaDemand`: the stack's pad on each flanking edge, times the net's NDR
+    /// factor), the wire share the rest. One row per layer in layer order; a layer below the min
+    /// routing layer is all zeros. Per edge (an H layer's x below `x_size - 1`, a V layer's y
+    /// below `y_size - 1`): resource is the capacity floored at 0, an edge whose demand exceeds
+    /// it overflows, the excess split between via and wire by the via share of the demand
+    /// (clamped to [0, 1]). The wire column is demand minus via, floored at 0. Usage is
+    /// 100 × demand / resource (0 with no resource). The overflow columns appear only when some
+    /// edge overflows. Values print with two decimals; the total row sums the rows and keeps the
+    /// largest edge overflow.
+    pub fn report_congestion(&self, log: &mut dyn crate::log::Sink) {
+        let g = &self.grid;
+        let (nl, xs, ys) = (g.num_layers, g.x_size, g.y_size);
+        let flat = |l: usize, x: usize, y: usize| (l * xs + x) * ys + y;
+        let mut via_demand = vec![0.0f64; nl * xs * ys];
+        for net in &self.nets {
+            let Some(tree) = &net.routing_tree else { continue };
+            let Ok(charges) = g.tree_demands(&self.design, tree, net.adopted, &net.ndr_costs) else { continue };
+            for c in charges.iter().filter(|c| c.kind == grid_graph::DemandKind::ViaPad) {
+                via_demand[flat(c.layer, c.edge.x as usize, c.edge.y as usize)] += c.demand * c.factor;
+            }
+        }
+        let mut rows = Vec::with_capacity(nl);
+        let mut overflowed_edges = 0usize;
+        for layer in 0..nl {
+            let horizontal = g.layer_directions[layer] == layers::H;
+            let mut row = CongestionRow { name: g.layer_names.get(layer).cloned().unwrap_or_default(), dir: if horizontal { "H" } else { "V" }, ..Default::default() };
+            if layer < g.min_routing_layer {
+                rows.push(row);
+                continue;
+            }
+            let (x_max, y_max) = if horizontal { (xs.saturating_sub(1), ys) } else { (xs, ys.saturating_sub(1)) };
+            for x in 0..x_max {
+                for y in 0..y_max {
+                    let edge = &g.graph_edges[layer][x][y];
+                    let capacity = edge.capacity.max(0.0);
+                    let edge_via = via_demand[flat(layer, x, y)];
+                    row.resource += capacity;
+                    row.demand += edge.demand;
+                    row.via += edge_via;
+                    let edge_overflow = edge.demand - capacity;
+                    if edge_overflow > 0.0 {
+                        let via_fraction = if edge.demand > 0.0 { (edge_via / edge.demand).clamp(0.0, 1.0) } else { 0.0 };
+                        row.via_overflow += edge_overflow * via_fraction;
+                        row.wire_overflow += edge_overflow * (1.0 - via_fraction);
+                        row.max_edge_overflow = row.max_edge_overflow.max(edge_overflow);
+                        overflowed_edges += 1;
+                    }
+                }
+            }
+            row.wire = (row.demand - row.via).max(0.0);
+            rows.push(row);
+        }
+        let mut total = CongestionRow { name: "Total".into(), ..Default::default() };
+        for r in &rows {
+            total.resource += r.resource;
+            total.wire += r.wire;
+            total.via += r.via;
+            total.demand += r.demand;
+            total.wire_overflow += r.wire_overflow;
+            total.via_overflow += r.via_overflow;
+            total.max_edge_overflow = total.max_edge_overflow.max(r.max_edge_overflow);
+        }
+        let has_overflow = overflowed_edges > 0;
+        let base = |c: [&str; 7]| format!("{:<7} {:>3} {:>12} {:>12} {:>12} {:>12} {:>10}", c[0], c[1], c[2], c[3], c[4], c[5], c[6]);
+        let extra = |c: [&str; 3]| format!(" {:>10} {:>10} {:>13}", c[0], c[1], c[2]);
+        let f2 = |v: f64| format!("{v:.2}");
+        let line = |r: &CongestionRow| {
+            let usage = if r.resource > 0.0 { 100.0 * r.demand / r.resource } else { 0.0 };
+            let mut s = base([&r.name, r.dir, &f2(r.resource), &f2(r.wire), &f2(r.via), &f2(r.demand), &f2(usage)]);
+            if has_overflow {
+                s += &extra([&f2(r.wire_overflow), &f2(r.via_overflow), &f2(r.max_edge_overflow)]);
+            }
+            s
+        };
+        log.info("GRT", 130, "CUGR congestion report:");
+        let mut header = base(["Layer", "Dir", "Resource", "Wire Dmd", "Via Dmd", "Total Dmd", "Usage (%)"]);
+        if has_overflow {
+            header += &extra(["Wire Ovf", "Via Ovf", "Max Edge Ovf"]);
+        }
+        let rule = "-".repeat(header.len());
+        log.report(header);
+        log.report(rule.clone());
+        for r in &rows {
+            log.report(line(r));
+        }
+        log.report(rule);
+        log.report(line(&total));
+    }
+}
+
 /// `reportIncrementalCongestion`, at the end of an incremental scope (`endIncremental`, the
 /// antenna repair's `IncrementalGRoute`): GRT-0128 when the route left overflow. Returns whether
 /// it warned (the global router is then congested).
@@ -1439,6 +1548,32 @@ mod tests {
         assert!(report_incremental_congestion(&mut c, &mut log));
         assert!(!report_incremental_congestion(&mut c, &mut log), "once");
         assert_eq!(log.iter().map(|m| m.line()).collect::<Vec<_>>(), vec!["[WARNING GRT-0128] Incremental global routing finished with congestion. Check the congestion regions in the DRC Viewer.".to_string()]);
+    }
+
+    // Upstream rule (`CUGR::reportCongestion`): GRT-0130, a header, a rule, one row per layer
+    // (layers below the min routing layer all zero), a rule and the total; the three overflow
+    // columns only when some edge overflows, the excess of an edge with no via demand all wire.
+    #[test]
+    fn grt_0130_reports_every_layer_and_overflow_columns_only_with_overflow() {
+        let mut c = router();
+        let text = |c: &Cugr| {
+            let mut log: Vec<crate::log::Msg> = Vec::new();
+            c.report_congestion(&mut log);
+            log.iter().map(|m| m.line()).collect::<Vec<_>>()
+        };
+        let calm = text(&c);
+        assert_eq!(calm[0], "[INFO GRT-0130] CUGR congestion report:");
+        assert_eq!(calm.len(), 3 + c.grid.num_layers + 2);
+        assert!(calm[1].starts_with("Layer   Dir     Resource") && !calm[1].contains("Wire Ovf"), "{}", calm[1]);
+        assert_eq!(calm[2], "-".repeat(calm[1].len()));
+        assert!(calm[3].contains(" 0.00 ") && calm[3].trim_end().ends_with("0.00"), "the layer below the min routing layer is all zeros: {}", calm[3]);
+        let l = c.grid.min_routing_layer;
+        let cap = c.grid.graph_edges[l][0][0].capacity.max(0.0);
+        c.grid.graph_edges[l][0][0].demand = cap + 2.0;
+        let hot = text(&c);
+        assert!(hot[1].ends_with("   Wire Ovf    Via Ovf  Max Edge Ovf"), "{}", hot[1]);
+        let total = hot.last().unwrap();
+        assert!(total.starts_with("Total") && total.ends_with("       2.00       0.00          2.00"), "{total}");
     }
 
     fn router() -> Cugr {
