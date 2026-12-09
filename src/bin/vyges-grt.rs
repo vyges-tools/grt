@@ -1636,6 +1636,8 @@ fn run(job: &Value) -> Result<Value, Fail> {
                 opts.nets_to_route = Some(pats.iter().flat_map(|p| names.iter().filter(|n| glob(p, n)).cloned().collect::<Vec<_>>()).collect());
             }
             "global_route" => {
+                // The estimator's RC as the script left it (CUGR's initLayerRC reads it).
+                opts.est_rc = Some(vyges_grt::global_route::EstRc(est_rc.clone()));
                 if cugr_ignores_fastroute_flags(step) {
                     (&mut log as &mut dyn vyges_grt::log::Sink).warn("GRT", 717, "-critical_nets_percentage, -resistance_aware and -res_aware_nets_percentage apply to FastRoute only; CUGR is timing driven whenever timing is available.");
                 }

@@ -132,9 +132,55 @@ impl InitCugrStages for InitCugrDb<'_> {
             selected: self.opts.nets_to_route.iter().flatten().cloned().collect(),
             skip_large_fanout: self.opts.skip_large_fanout,
         };
-        self.cugr = Some(init(&facts, &drivers, self.min, self.max, &selection).map_err(|e| format!("{e:?}"))?);
+        let mut cugr = init(&facts, &drivers, self.min, self.max, &selection).map_err(|e| format!("{e:?}"))?;
+        // CUGR::init: the grid graph, then initLayerRC.
+        init_layer_rc(self.db, self.opts, &mut cugr, &mut self.log)?;
+        self.cugr = Some(cugr);
         Ok(())
     }
+}
+
+/// `hasTiming` (OpenROAD #12450, in the b6cfa691 pin): a liberty library AND at least one clock in
+/// the constraints — a library alone no longer makes CUGR timing driven.
+pub fn has_timing(opts: &RouteOptions) -> bool {
+    opts.liberty.is_some() && !opts.clock_sources.is_empty()
+}
+
+/// `initLayerRC` (OpenROAD #12450, in the b6cfa691 pin), at the end of `CUGR::init`.
+///
+/// Upstream rules: per grid layer, the routing layer of level `layer + 1` (none: zeros); its R
+/// (ohm/m) and C (F/m) from the estimator's `layerRC(layer)` — the largest over the scenes, each
+/// scene falling back to the LEF ([`vyges_est::rc::layer_rc_max_of`]) — times metres per DBU
+/// (`1e-6 / dbu_per_micron`); the via resistance from the cut layer just above, when that is a
+/// CUT layer. Then `setLayerRC`; with timing but no delay model, GRT-0718.
+fn init_layer_rc(db: &Db, opts: &RouteOptions, cugr: &mut Cugr, log: &mut dyn crate::log::Sink) -> Res<()> {
+    let default_rc;
+    let rc = match &opts.est_rc {
+        Some(rc) => &rc.0,
+        None => {
+            default_rc = vyges_est::rc::Rc::new();
+            &default_rc
+        }
+    };
+    let meters_per_dbu = 1e-6 / f64::from(db.tech_get_db_units_per_micron());
+    let n = cugr.grid.num_layers;
+    let (mut res_per_dbu, mut cap_per_dbu, mut via_res) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+    let levels: std::collections::BTreeMap<i32, String> = db.tech_get_layers().into_iter().filter(|l| db.layer_get_routing_level(l) > 0).map(|l| (db.layer_get_routing_level(&l), l)).collect();
+    for l in 0..n {
+        let Some(layer) = levels.get(&(l as i32 + 1)) else { continue };
+        let (res, cap) = vyges_est::rc::layer_rc_max_of(rc, db, layer)?;
+        res_per_dbu[l] = res * meters_per_dbu;
+        cap_per_dbu[l] = cap * meters_per_dbu;
+        let cut = db.layer_get_upper_layer(layer);
+        if !cut.is_empty() && db.layer_get_type(&cut).is_ok_and(|t| t == "CUT") {
+            via_res[l] = vyges_est::rc::layer_rc_max_of(rc, db, &cut)?.0;
+        }
+    }
+    cugr.grid.set_layer_rc(res_per_dbu, cap_per_dbu, via_res, cugr.constants.delay_weight);
+    if !cugr.grid.has_delay_model() && has_timing(opts) {
+        log.warn("GRT", 718, "No routing layer has both resistance and capacitance; CUGR routes without wire delay cost.");
+    }
+    Ok(())
 }
 
 /// `initCUGR`, after `globalRoute`'s `getMinMaxLayer` (an unset max routing layer is computed and

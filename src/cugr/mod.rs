@@ -51,6 +51,9 @@ pub struct Constants {
     pub maze_logistic_slope: f64,
     pub resistance_min_net_length: i32,
     pub resistance_weight: f64,
+    /// `delay_weight` (OpenROAD #12450): the delay cost of one gcell of reference-layer wire
+    /// driving another.
+    pub delay_weight: f64,
     pub congestion_gate_penalty: f64,
 }
 
@@ -69,6 +72,7 @@ impl Default for Constants {
             maze_logistic_slope: 0.5,
             resistance_min_net_length: 3,
             resistance_weight: 50.0,
+            delay_weight: 3.0,
             congestion_gate_penalty: 4.0,
         }
     }

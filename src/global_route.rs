@@ -29,6 +29,17 @@ use crate::tracks::{calc_layer_pitches, init_routing_tracks, RoutingTracks};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
+/// The estimator's RC state, held by [`RouteOptions`]: equal when it prints the same (the
+/// estimator's type has no `PartialEq`).
+#[derive(Debug, Clone)]
+pub struct EstRc(pub vyges_est::rc::Rc);
+
+impl PartialEq for EstRc {
+    fn eq(&self, other: &Self) -> bool {
+        format!("{:?}", self.0) == format!("{:?}", other.0)
+    }
+}
+
 /// The run's options the database does not hold.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteOptions {
@@ -78,6 +89,9 @@ pub struct RouteOptions {
     pub layer_rc: std::collections::BTreeMap<i32, (f64, f64)>,
     /// `set_layer_rc -via` — the estimator's table for a cut layer, by its name (ohms per cut).
     pub via_rc: std::collections::BTreeMap<String, f64>,
+    /// The estimator's RC state (`set_layer_rc` per scene) as the script left it, for CUGR's
+    /// `initLayerRC`; `None`: no command set any (one scene, the LEF values).
+    pub est_rc: Option<EstRc>,
     pub critical_nets_percentage: f32,
     /// CUGR's slacks as each net-order sort reads them, captured from the reference: per
     /// `-use_cugr` call, per sort (stage 1's first, then stage 3's, 4's and each RRR round's),
@@ -132,6 +146,7 @@ impl RouteOptions {
             cugr_raw_slacks: None,
             layer_rc: std::collections::BTreeMap::new(),
             via_rc: std::collections::BTreeMap::new(),
+            est_rc: None,
             critical_nets_percentage: 10.0,
             cugr_slacks: None,
             adjustment: 0.0,

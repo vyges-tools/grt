@@ -56,6 +56,24 @@ pub struct GridGraph {
     /// `congestion_scale_`: per layer its pitch over the reference layer's (the min routing layer,
     /// clamped to the grid); 1 where either pitch is not positive (OpenROAD #12450).
     pub congestion_scale: Vec<f64>,
+    /// The per-layer delay model `setLayerRC` leaves (OpenROAD #12450); all zero until set, which
+    /// turns the delay cost off.
+    pub delay: DelayModel,
+}
+
+/// `setLayerRC`'s state: per routing layer the wire resistance (ohm/DBU) and capacitance (F/DBU)
+/// at the default width and the resistance (ohm) of the via above; the reference layer's
+/// capacitance; per direction the largest wire RC; and `delay_norm_`, which turns a delay (s) into
+/// cost (0: no delay model).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DelayModel {
+    pub res_per_dbu: Vec<f64>,
+    pub cap_per_dbu: Vec<f64>,
+    pub via_res: Vec<f64>,
+    pub ref_cap_per_dbu: f64,
+    pub worst_res_per_dbu: [f64; 2],
+    pub worst_cap_per_dbu: [f64; 2],
+    pub delay_norm: f64,
 }
 
 impl GridGraph {
@@ -82,6 +100,7 @@ impl GridGraph {
             grid_tracks: vec![Vec::new(); num_layers],
             original_resources_per_layer: Vec::new(),
             congestion_scale: Self::congestion_scales(design, min_routing_layer),
+            delay: DelayModel::default(),
         };
         g.compute_grid_centers();
         g.init_capacities_from_tracks(design);
@@ -118,6 +137,104 @@ impl GridGraph {
     /// `getEdgeLength(direction, edge_index)`: centre to centre.
     pub fn edge_length(&self, direction: usize, edge_index: usize) -> i32 {
         self.grid_centers[direction][edge_index + 1] - self.grid_centers[direction][edge_index]
+    }
+
+    /// `setLayerRC(res_per_dbu, cap_per_dbu, via_res)` (OpenROAD #12450, in the b6cfa691 pin).
+    ///
+    /// Upstream rules: each vector is cut or zero-padded to the layer count. The reference layer is
+    /// the lowest routing layer (the min routing layer, clamped) with BOTH a positive R and C;
+    /// with none, the reference capacitance and `delay_norm_` are 0 (no delay model) and the
+    /// per-direction worst RC stays 0. Otherwise the worst RC per direction is the maximum over
+    /// the layers from the min routing layer up; the mean gcell length is the x gridlines' span
+    /// over the x size (at least 1), in double; `delay_norm_ = delay_weight / (R_ref * C_ref *
+    /// gcell * gcell)`, left to right, 0 when that delay is not positive.
+    pub fn set_layer_rc(&mut self, mut res_per_dbu: Vec<f64>, mut cap_per_dbu: Vec<f64>, mut via_res: Vec<f64>, delay_weight: f64) {
+        let n = self.num_layers;
+        res_per_dbu.resize(n, 0.0);
+        cap_per_dbu.resize(n, 0.0);
+        via_res.resize(n, 0.0);
+        let min_layer = self.min_routing_layer.min(n.saturating_sub(1));
+        let mut ref_layer = min_layer;
+        while ref_layer < n && (res_per_dbu[ref_layer] <= 0.0 || cap_per_dbu[ref_layer] <= 0.0) {
+            ref_layer += 1;
+        }
+        let mut d = DelayModel { res_per_dbu, cap_per_dbu, via_res, ..DelayModel::default() };
+        if ref_layer < n {
+            d.ref_cap_per_dbu = d.cap_per_dbu[ref_layer];
+            for l in min_layer..n {
+                let dir = self.layer_directions[l];
+                d.worst_res_per_dbu[dir] = d.worst_res_per_dbu[dir].max(d.res_per_dbu[l]);
+                d.worst_cap_per_dbu[dir] = d.worst_cap_per_dbu[dir].max(d.cap_per_dbu[l]);
+            }
+            let xs = &self.gridlines[0];
+            let gcell_length = f64::from(xs[xs.len() - 1] - xs[0]) / (self.x_size.max(1) as f64);
+            let ref_delay = d.res_per_dbu[ref_layer] * d.ref_cap_per_dbu * gcell_length * gcell_length;
+            d.delay_norm = if ref_delay > 0.0 { delay_weight / ref_delay } else { 0.0 };
+        }
+        self.delay = d;
+    }
+
+    /// `hasDelayModel`.
+    pub fn has_delay_model(&self) -> bool {
+        self.delay.delay_norm > 0.0
+    }
+
+    /// `getDistance(u, v)`: the planar distance (DBU) between two gcell centres.
+    pub fn distance(&self, u: Point, v: Point) -> i32 {
+        (self.grid_centers[0][u.x as usize] - self.grid_centers[0][v.x as usize]).abs() + (self.grid_centers[1][u.y as usize] - self.grid_centers[1][v.y as usize]).abs()
+    }
+
+    /// `getWireDelayCost(layer, u, v, wire_width, net_factor, load, driver_res, criticality)`
+    /// (OpenROAD #12450, in the b6cfa691 pin): the Elmore delay cost of a wire from `u` to `v`.
+    ///
+    /// Upstream rules: 0 for a criticality not above 0 or no delay model. Along the wire, an edge
+    /// FITS when its free capacity is at least the net's demand factor plus one track; the fit
+    /// share of the summed edge lengths blends the layer's RC with the direction's worst
+    /// (`fit * own + (1 - fit) * worst`), after an NDR width scales R by `default / width`. The
+    /// length is the centre-to-centre distance; `delay = R * L * (load + C / 2) + R_drv * C` with
+    /// `C = c * L`, and the cost `delay_norm * criticality * delay`, left to right.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wire_delay_cost(&self, design: &Design, layer: usize, u: Point, v: Point, wire_width: i32, net_factor: f64, load: f64, driver_res: f64, criticality: f32) -> f64 {
+        let d = &self.delay;
+        if criticality <= 0.0 || d.delay_norm <= 0.0 {
+            return 0.0;
+        }
+        let direction = self.layer_directions[layer];
+        let (lo, hi) = (u.get(direction).min(v.get(direction)), u.get(direction).max(v.get(direction)));
+        let (mut fit_length, mut total_length) = (0.0f64, 0.0f64);
+        for i in lo..hi {
+            let e = if direction == H { &self.graph_edges[layer][i as usize][u.y as usize] } else { &self.graph_edges[layer][u.x as usize][i as usize] };
+            let edge_length = f64::from(self.edge_length(direction, i as usize));
+            total_length += edge_length;
+            if e.capacity - e.demand >= net_factor + 1.0 {
+                fit_length += edge_length;
+            }
+        }
+        let mut res = d.res_per_dbu[layer];
+        let mut cap_per_dbu = d.cap_per_dbu[layer];
+        let default_width = design.layers[layer].width;
+        if wire_width > 0 && default_width > 0 {
+            res *= f64::from(default_width) / f64::from(wire_width);
+        }
+        if total_length > 0.0 {
+            let fit = fit_length / total_length;
+            res = fit * res + (1.0 - fit) * d.worst_res_per_dbu[direction];
+            cap_per_dbu = fit * cap_per_dbu + (1.0 - fit) * d.worst_cap_per_dbu[direction];
+        }
+        let length = f64::from(self.distance(u, v));
+        let cap = cap_per_dbu * length;
+        let delay = res * length * (load + cap / 2.0) + driver_res * cap;
+        d.delay_norm * f64::from(criticality) * delay
+    }
+
+    /// `getViaDelayCost(lower_layer, load, criticality)`: `delay_norm * criticality * R_via * load`;
+    /// 0 for a criticality not above 0 or no delay model.
+    pub fn via_delay_cost(&self, lower_layer: usize, load: f64, criticality: f32) -> f64 {
+        let d = &self.delay;
+        if criticality <= 0.0 || d.delay_norm <= 0.0 {
+            return 0.0;
+        }
+        d.delay_norm * f64::from(criticality) * d.via_res[lower_layer] * load
     }
 
     /// `ref_resistance_`, `ref_via_resistance_`: the first non-zero sheet and via resistance over
@@ -1315,6 +1432,64 @@ mod tests {
         g.commit_tree(&d, &t, true, &[], false, &mut log).unwrap();
         // (Up to float residue: the same adds in the same order, negated, as upstream.)
         assert!(g.graph_edges.iter().flatten().flatten().all(|e| e.demand.abs() < 1e-12));
+    }
+
+    // Upstream rules (GridGraph::setLayerRC, OpenROAD #12450): the vectors are padded to the layer
+    // count; the reference layer is the LOWEST from the min routing layer with both R and C (m2
+    // has no R, so m3); the worst RC per direction runs over the min routing layer and up only
+    // (m1's larger R does not count); delay_norm = delay_weight / (R_ref * C_ref * gcell^2), the
+    // gcell the x gridlines' span over the x size. With no layer carrying both, no delay model.
+    #[test]
+    fn the_delay_scale_is_the_lowest_layer_with_r_and_c() {
+        let d = Design::new(&facts(), &Constants::default(), 2, 3, &crate::cugr::design::NetSelection::default()).unwrap();
+        let mut g = GridGraph::new(&d, 1).unwrap();
+        assert_eq!(g.layer_directions, vec![H, V, H]);
+        g.set_layer_rc(vec![9.0, 0.0, 2.0], vec![1.0, 5.0, 3.0], vec![0.5, 0.25], 3.0);
+        assert_eq!(g.delay.via_res, vec![0.5, 0.25, 0.0], "padded to the layer count");
+        assert_eq!(g.delay.ref_cap_per_dbu, 3.0);
+        assert_eq!(g.delay.worst_res_per_dbu, [2.0, 0.0]);
+        assert_eq!(g.delay.worst_cap_per_dbu, [3.0, 5.0]);
+        let gcell = f64::from(g.gridlines[0][3] - g.gridlines[0][0]) / 3.0;
+        assert_eq!(g.delay.delay_norm, 3.0 / (2.0 * 3.0 * gcell * gcell));
+        assert!(g.has_delay_model());
+        g.set_layer_rc(vec![9.0, 0.0, 2.0], vec![0.0, 5.0, 0.0], vec![], 3.0);
+        assert!(!g.has_delay_model(), "no layer from the min up has both R and C");
+        assert_eq!((g.delay.ref_cap_per_dbu, g.delay.worst_res_per_dbu), (0.0, [0.0, 0.0]));
+    }
+
+    // Upstream rules (GridGraph::getWireDelayCost / getViaDelayCost, OpenROAD #12450): an edge fits
+    // when its free capacity is at least the net factor plus one track; the fit share of the wire's
+    // length blends the layer's RC with the direction's worst (an NDR width first scales R by
+    // default / width); delay = R*L*(load + C*L/2) + Rdrv*C*L over the centre distance L; the cost
+    // is delay_norm * criticality * delay, and 0 at criticality 0. A via costs
+    // delay_norm * criticality * R_via * load.
+    #[test]
+    fn the_wire_delay_prices_the_edges_without_headroom_at_the_worst_rc() {
+        let d = Design::new(&facts(), &Constants::default(), 1, 3, &crate::cugr::design::NetSelection::default()).unwrap();
+        let mut g = GridGraph::new(&d, 0).unwrap();
+        g.set_layer_rc(vec![9.0, 0.0, 2.0], vec![1.0, 5.0, 3.0], vec![0.5, 0.25, 0.0], 3.0);
+        assert_eq!((g.delay.worst_res_per_dbu[H], g.delay.worst_cap_per_dbu[H]), (9.0, 3.0), "m1 counts from min layer 0");
+        let norm = g.delay.delay_norm;
+        assert_eq!(norm, 3.0 / (9.0 * 1.0 * (f64::from(g.gridlines[0][3] - g.gridlines[0][0]) / 3.0).powi(2)), "m1 is the reference");
+        g.graph_edges[2][0][0] = GraphEdge { capacity: 3.0, demand: 1.0 };
+        g.graph_edges[2][1][0] = GraphEdge { capacity: 3.0, demand: 1.5 };
+        let (a, b) = (Point::new(0, 0), Point::new(2, 0));
+        let (l0, l1) = (f64::from(g.edge_length(H, 0)), f64::from(g.edge_length(H, 1)));
+        let fit = l0 / (l0 + l1);
+        let len = f64::from(g.distance(a, b));
+        let expect = |r: f64| {
+            let res = fit * r + (1.0 - fit) * 9.0;
+            let cpd = fit * 3.0 + (1.0 - fit) * 3.0;
+            let cap = cpd * len;
+            norm * f64::from(0.5f32) * (res * len * (2e-15 + cap / 2.0) + 100.0 * cap)
+        };
+        assert_eq!(g.wire_delay_cost(&d, 2, a, b, 0, 1.0, 2e-15, 100.0, 0.5), expect(2.0));
+        assert_eq!(g.wire_delay_cost(&d, 2, b, a, 0, 1.0, 2e-15, 100.0, 0.5), expect(2.0), "either end first");
+        let w = d.layers[2].width;
+        assert_eq!(g.wire_delay_cost(&d, 2, a, b, 2 * w, 1.0, 2e-15, 100.0, 0.5), expect(2.0 * f64::from(w) / f64::from(2 * w)), "an NDR width scales R before the blend");
+        assert_eq!(g.wire_delay_cost(&d, 2, a, b, 0, 1.0, 2e-15, 100.0, 0.0), 0.0);
+        assert_eq!(g.via_delay_cost(1, 2e-15, 0.5), norm * f64::from(0.5f32) * 0.25 * 2e-15);
+        assert_eq!(g.via_delay_cost(1, 2e-15, 0.0), 0.0);
     }
 
     #[test]
