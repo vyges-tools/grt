@@ -503,6 +503,20 @@ fn read_constraints(timing: &Timing, scenes: &Scenes, nl: &Netlist) -> Result<Op
     Ok(Some(SceneConstraints { sdc, envs: vec![SdcEnv::default(); scenes.libs.len().max(1)], notes: Vec::new() }))
 }
 
+/// `ClkNetwork` for each scene's graph: the pins on an ideal (not propagated) clock's network and
+/// the ideal clock slew there.
+///
+/// Upstream rule (OpenSTA `GraphDelayCalc`, `edgeFromSlew` and the timing checks): a register's
+/// clock-to-Q arc and a check's clock side read the IDEAL clock slew at a pin of an ideal clock's
+/// network (`ClkNetwork::idealClkSlew`: the clock's `set_clock_transition`, else 0), not the slew
+/// the clock buffers and wires in front of it compute.
+fn ideal_clocks(t: &mut SceneTimers<'_>) {
+    for g in t.graphs.iter_mut() {
+        g.ideal_clock = vyges_sta::search::ideal_clock_pins(g, &t.sdc);
+        g.ideal_clock_slew = vyges_sta::search::ideal_clock_slews(g, &t.sdc);
+    }
+}
+
 /// Every net's worst load slack over the scenes, timed in full or (with `held`) incrementally:
 /// `vyges_sta::scenes::net_slacks` on the scene set's timers, the graphs built for this read.
 fn net_slacks_timed(timing: &Timing, scenes: &Scenes, nl: &Netlist, par: &HashMap<String, NetParasitics>, read: Read<'_>, worst: Option<&mut f32>) -> Result<HashMap<String, f32>, String> {
@@ -512,6 +526,7 @@ fn net_slacks_timed(timing: &Timing, scenes: &Scenes, nl: &Netlist, par: &HashMa
     let libs = scenes.slices(timing);
     let timed = crate::dbg::stage("makeGraph (scene timers)");
     let mut t = SceneTimers::for_design(&libs, scenes.link, NetlistRef::Borrowed(nl), None, c)?;
+    ideal_clocks(&mut t);
     drop(timed);
     if crate::dbg::on(crate::dbg::TIMER_STATS) {
         crate::dbg::line(crate::dbg::TIMER_STATS, format!("read: parasitic nets {}; {}", par.len(), stats::graphs(&t.graphs)));
@@ -866,6 +881,61 @@ mod tests {
     fn wire(cap: f32) -> HashMap<String, NetParasitics> {
         let net = NetParasitics { node_names: vec!["x1/Y".into(), "y".into()], network: Network { node_caps: vec![cap, cap], resistors: vec![(0, 1, 100.0)] }, ..Default::default() };
         [("y".to_string(), net)].into()
+    }
+
+    /// Rule (OpenSTA `ClkNetwork::idealClkSlew`): with an IDEAL clock, a register's clock-to-Q
+    /// delay reads the ideal clock slew (0 with no `set_clock_transition`) at its clock pin, not
+    /// the slew the clock buffer in front of it drives; a propagated clock reads the buffer's.
+    #[test]
+    fn an_ideal_clock_s_register_reads_the_ideal_clock_slew() {
+        let text = r#"library (l) {
+  time_unit : "1ns"; capacitive_load_unit (1,pf);
+  lu_table_template (t1) { variable_1 : input_net_transition; index_1 ("0, 0.1"); }
+  cell (cbuf) {
+    pin (A) { direction : input; capacitance : 0.001; }
+    pin (X) { direction : output; function : "A";
+      timing () { related_pin : "A"; timing_sense : positive_unate;
+        cell_rise (scalar) { values ("0.05"); } rise_transition (scalar) { values ("0.1"); }
+        cell_fall (scalar) { values ("0.05"); } fall_transition (scalar) { values ("0.1"); } } }
+  }
+  cell (dff) {
+    ff (IQ, IQN) { next_state : "D"; clocked_on : "CLK"; }
+    pin (CLK) { direction : input; clock : true; capacitance : 0.001; }
+    pin (D) { direction : input; capacitance : 0.001; }
+    pin (Q) { direction : output; function : "IQ";
+      timing () { related_pin : "CLK"; timing_type : rising_edge;
+        cell_rise (t1) { values ("0.2, 0.5"); } rise_transition (scalar) { values ("0.1"); }
+        cell_fall (t1) { values ("0.2, 0.5"); } fall_transition (scalar) { values ("0.1"); } } }
+  }
+}"#;
+        let l = || Library::read(&vyges_sta::liberty_parse::parse(text).unwrap()).unwrap();
+        let (b, f) = (|p: &str| Conn::Inst(0, p.into()), |p: &str| Conn::Inst(1, p.into()));
+        let nl = Netlist {
+            insts: vec![vyges_sta::netlist::inst("cb", "cbuf"), vyges_sta::netlist::inst("r", "dff")],
+            ports: vec![("clk".into(), PortDir::Input), ("d".into(), PortDir::Input), ("q".into(), PortDir::Output)],
+            nets: vec![
+                Net { name: "clk".into(), pins: vec![b("A"), Conn::Port(0)] }.into(),
+                Net { name: "ck".into(), pins: vec![b("X"), f("CLK")] }.into(),
+                Net { name: "d".into(), pins: vec![f("D"), Conn::Port(1)] }.into(),
+                Net { name: "q".into(), pins: vec![f("Q"), Conn::Port(2)] }.into(),
+            ],
+        };
+        let timing = |propagated: bool| {
+            let constraints = Constraints {
+                clock: Some(("clk".into(), 2.0, vec!["clk".into()], None)),
+                propagated,
+                input_delays: vec![(UserValue::Literal(0.1), PortSet::Named(vec!["d".into()]))],
+                output_delays: vec![(UserValue::Literal(0.1), PortSet::Named(vec!["q".into()]))],
+            };
+            Timing { libs: vec![l()], constraints, sdc: None }
+        };
+        let (ideal, worst) = net_slacks_and_worst_on(&timing(false), &Scenes::default(), &nl, &in_netlist_order(&nl), &HashMap::new()).unwrap();
+        // 2 ns - 0.1 output delay - 0.2 clock-to-Q at slew 0, the ideal clock edge at 0.
+        assert!((ideal["q"] - 1.7e-9).abs() < 1e-13, "ideal: {}", ideal["q"]);
+        assert_eq!(worst, ideal["q"], "the only endpoint");
+        let propagated = net_slacks_on(&timing(true), &Scenes::default(), &nl, &in_netlist_order(&nl), &HashMap::new()).unwrap();
+        // The buffer's 0.05 ns and its 0.1 ns slew at CLK (clock-to-Q 0.5).
+        assert!((propagated["q"] - 1.35e-9).abs() < 1e-13, "propagated: {}", propagated["q"]);
     }
 
     /// Rule (`getNetSlack` = `Sta::slack(net, max)`: the least over the net's loads, each the least
