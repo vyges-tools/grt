@@ -128,6 +128,10 @@ impl Cugr {
         }
         let net = &mut self.nets[k];
         net.slack = 0.0;
+        // Rebuilt as new but keeping its peak criticality (OpenROAD #12450, like updateNet): the
+        // pin caps are read again.
+        net.pin_caps.clear();
+        net.driver_resistance = 0.0;
         net.preferred_aps.clear();
         net.routing_tree = None;
         net.adopted = false;

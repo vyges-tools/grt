@@ -457,7 +457,16 @@ pub fn net_slacks(timing: &Timing, scenes: &Scenes, nl: &Netlist, pin_ids: &[Vec
 /// The same, on networks already in the timer's form.
 /// `pin_ids`: [`pin_ids`], the order each net's loads are folded in.
 pub fn net_slacks_on(timing: &Timing, scenes: &Scenes, nl: &Netlist, pin_ids: &[Vec<u64>], par: &HashMap<String, NetParasitics>) -> Result<HashMap<String, f32>, String> {
-    net_slacks_timed(timing, scenes, nl, par, Read::Full(pin_ids))
+    net_slacks_timed(timing, scenes, nl, par, Read::Full(pin_ids), None)
+}
+
+/// [`net_slacks_on`], and the design's worst max slack as `Sta::worstSlack(max)` reads it: the
+/// least over the ENDPOINTS' own slacks (`wnsSlack`), every scene — not the least net slack, which
+/// a non-endpoint load's rounding can put below it. 0 floor is the caller's.
+pub fn net_slacks_and_worst_on(timing: &Timing, scenes: &Scenes, nl: &Netlist, pin_ids: &[Vec<u64>], par: &HashMap<String, NetParasitics>) -> Result<(HashMap<String, f32>, f32), String> {
+    let mut worst = vyges_sta::search::INF_SLACK;
+    let m = net_slacks_timed(timing, scenes, nl, par, Read::Full(pin_ids), Some(&mut worst))?;
+    Ok((m, worst))
 }
 
 /// [`net_slacks`] through a timer kept across reads (`held`), as the reference's one `dbSta` is.
@@ -467,7 +476,7 @@ pub fn net_slacks_on(timing: &Timing, scenes: &Scenes, nl: &Netlist, pin_ids: &[
 /// does not re-time its fanout, so a value it does not reach stays as it was.
 pub fn net_slacks_incremental(timing: &Timing, scenes: &Scenes, nl: &Netlist, pin_ids: &[Vec<u64>], parasitics: &BTreeMap<String, crate::parasitics::Network>, held: &mut HeldTimers) -> Result<HashMap<String, f32>, String> {
     let par: HashMap<String, NetParasitics> = parasitics.iter().map(|(net, n)| (net.clone(), timer_network(net, n))).collect();
-    net_slacks_timed(timing, scenes, nl, &par, Read::Held(held, pin_ids))
+    net_slacks_timed(timing, scenes, nl, &par, Read::Held(held, pin_ids), None)
 }
 
 /// How a read is timed: in full, or on timers kept across reads. Either folds each net's loads in
@@ -496,7 +505,7 @@ fn read_constraints(timing: &Timing, scenes: &Scenes, nl: &Netlist) -> Result<Op
 
 /// Every net's worst load slack over the scenes, timed in full or (with `held`) incrementally:
 /// `vyges_sta::scenes::net_slacks` on the scene set's timers, the graphs built for this read.
-fn net_slacks_timed(timing: &Timing, scenes: &Scenes, nl: &Netlist, par: &HashMap<String, NetParasitics>, read: Read<'_>) -> Result<HashMap<String, f32>, String> {
+fn net_slacks_timed(timing: &Timing, scenes: &Scenes, nl: &Netlist, par: &HashMap<String, NetParasitics>, read: Read<'_>, worst: Option<&mut f32>) -> Result<HashMap<String, f32>, String> {
     let Some(c) = read_constraints(timing, scenes, nl)? else {
         return Ok(nl.nets.iter().map(|n| (n.name.clone(), 1e30)).collect());
     };
@@ -512,7 +521,7 @@ fn net_slacks_timed(timing: &Timing, scenes: &Scenes, nl: &Netlist, par: &HashMa
     // so the link scene's graph decides.
     Search::in_graph_order(&t.graphs[0], &t.sdc).constraints_modelled()?;
     let (held, pin_ids) = match read {
-        Read::Full(pin_ids) => return full_scene_slacks(&mut t, par, pin_ids),
+        Read::Full(pin_ids) => return full_scene_slacks(&mut t, par, pin_ids, worst),
         Read::Held(h, pin_ids) => (h, pin_ids),
     };
     // `Sta::slack` → `findRequireds` → `findArrivals` → `findDelays`, each from the state the
@@ -548,7 +557,7 @@ fn net_slacks_timed(timing: &Timing, scenes: &Scenes, nl: &Netlist, par: &HashMa
 /// loads' running values: one scene's paths are held at a time, not every scene's. The scenes do
 /// not read each other (each graph its own delays, each search its own paths), so the order of
 /// the timing passes does not move a value.
-fn full_scene_slacks(t: &mut SceneTimers<'_>, par: &HashMap<String, NetParasitics>, pin_ids: &[Vec<u64>]) -> Result<HashMap<String, f32>, String> {
+fn full_scene_slacks(t: &mut SceneTimers<'_>, par: &HashMap<String, NetParasitics>, pin_ids: &[Vec<u64>], mut worst: Option<&mut f32>) -> Result<HashMap<String, f32>, String> {
     let loads = net_loads(&t.graphs[0], pin_ids)?;
     let mut running = vec![vyges_sta::search::INF_SLACK; t.graphs[0].vertices.len()];
     let stats_on = crate::dbg::on(crate::dbg::TIMER_STATS);
@@ -566,6 +575,13 @@ fn full_scene_slacks(t: &mut SceneTimers<'_>, par: &HashMap<String, NetParasitic
         let timed = crate::dbg::stage(&format!("findRequireds scene {k}"));
         s.find_requireds()?;
         drop(timed);
+        if let Some(w) = worst.as_deref_mut() {
+            for v in 0..s.paths.len() {
+                if s.is_endpoint(v) {
+                    *w = w.min(s.wns_slack(v, true));
+                }
+            }
+        }
         fold_scene(&mut running, &loads, &s.paths);
     }
     Ok(t.graphs[0]
@@ -876,15 +892,15 @@ mod tests {
         let par = wire(0.5e-12);
         let full = net_slacks_on(&t, &sc, &nl, &in_netlist_order(&nl), &par).unwrap();
         let mut held = HeldTimers::default();
-        net_slacks_timed(&t, &sc, &nl, &HashMap::new(), Read::Held(&mut held, &in_netlist_order(&nl))).unwrap();
+        net_slacks_timed(&t, &sc, &nl, &HashMap::new(), Read::Held(&mut held, &in_netlist_order(&nl)), None).unwrap();
         assert_eq!(held.incs.len(), 2, "one timer per scene, held");
         let mut stale = HeldTimers::default();
-        net_slacks_timed(&t, &sc, &nl, &HashMap::new(), Read::Held(&mut stale, &in_netlist_order(&nl))).unwrap();
+        net_slacks_timed(&t, &sc, &nl, &HashMap::new(), Read::Held(&mut stale, &in_netlist_order(&nl)), None).unwrap();
         for pin in ["x1/Y", "y"] {
             held.delays_invalid_from(pin);
         }
-        assert_eq!(net_slacks_timed(&t, &sc, &nl, &par, Read::Held(&mut held, &in_netlist_order(&nl))).unwrap(), full);
-        let not_invalidated = net_slacks_timed(&t, &sc, &nl, &par, Read::Held(&mut stale, &in_netlist_order(&nl))).unwrap();
+        assert_eq!(net_slacks_timed(&t, &sc, &nl, &par, Read::Held(&mut held, &in_netlist_order(&nl)), None).unwrap(), full);
+        let not_invalidated = net_slacks_timed(&t, &sc, &nl, &par, Read::Held(&mut stale, &in_netlist_order(&nl)), None).unwrap();
         assert_ne!(not_invalidated["y"], full["y"], "without the invalidation the read is stale (the test can fail)");
     }
 
@@ -899,11 +915,11 @@ mod tests {
         let (nl, t, sc) = (netlist(), timing(vec![slow(), fast()]), scenes(vec![vec![slow()], vec![fast()]]));
         let par = wire(0.5e-12);
         let misaligned: Vec<Vec<u64>> = nl.nets.iter().map(|n| vec![0; n.pins.len() + 1]).collect();
-        let refused = net_slacks_timed(&t, &sc, &nl, &par, Read::Held(&mut HeldTimers::default(), &misaligned));
+        let refused = net_slacks_timed(&t, &sc, &nl, &par, Read::Held(&mut HeldTimers::default(), &misaligned), None);
         assert!(refused.as_ref().is_err_and(|e| e.contains("pin ids")), "{refused:?}");
         let reversed: Vec<Vec<u64>> = nl.nets.iter().map(|n| (0..n.pins.len() as u64).rev().collect()).collect();
         let full = net_slacks_on(&t, &sc, &nl, &reversed, &par).unwrap();
-        let held = net_slacks_timed(&t, &sc, &nl, &par, Read::Held(&mut HeldTimers::default(), &reversed)).unwrap();
+        let held = net_slacks_timed(&t, &sc, &nl, &par, Read::Held(&mut HeldTimers::default(), &reversed), None).unwrap();
         assert_eq!(held.len(), full.len());
         for (net, s) in &full {
             assert_eq!(s.to_bits(), held[net].to_bits(), "{net}");
@@ -919,7 +935,7 @@ mod tests {
         let (nl, t, sc) = (netlist(), timing(vec![slow(), fast()]), scenes(vec![vec![slow()], vec![fast()]]));
         let par = wire(0.5e-12);
         let unheld = net_slacks_on(&t, &sc, &nl, &in_netlist_order(&nl), &par).unwrap();
-        let first = net_slacks_timed(&t, &sc, &nl, &par, Read::Held(&mut HeldTimers::default(), &in_netlist_order(&nl))).unwrap();
+        let first = net_slacks_timed(&t, &sc, &nl, &par, Read::Held(&mut HeldTimers::default(), &in_netlist_order(&nl)), None).unwrap();
         assert_eq!(unheld.len(), first.len());
         for (net, s) in &unheld {
             assert_eq!(s.to_bits(), first[net].to_bits(), "{net}");
@@ -940,7 +956,7 @@ mod tests {
         t.sdc = Some(s);
         let unheld = net_slacks_on(&t, &sc, &nl, &in_netlist_order(&nl), &HashMap::new());
         assert!(unheld.as_ref().is_err_and(|e| e.contains("not modelled")), "{unheld:?}");
-        let held = net_slacks_timed(&t, &sc, &nl, &HashMap::new(), Read::Held(&mut HeldTimers::default(), &in_netlist_order(&nl)));
+        let held = net_slacks_timed(&t, &sc, &nl, &HashMap::new(), Read::Held(&mut HeldTimers::default(), &in_netlist_order(&nl)), None);
         assert!(held.is_err_and(|e| e.contains("not modelled")));
     }
 

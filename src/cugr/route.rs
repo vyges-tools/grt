@@ -177,6 +177,63 @@ fn pin_loads(db: &Db, opts: &RouteOptions, cugr: &Cugr) -> Res<std::collections:
     Ok(out)
 }
 
+/// `upstreamCriticality(net)` (OpenROAD #12450, in the b6cfa691 pin): a net new to the router
+/// takes the criticality of the net it was split from.
+///
+/// Upstream rules: up to 8 hops, from the net: its first output terminal (`getFirstOutput`: the
+/// first instance terminal of type OUTPUT that is not a supply pin; none → 0); that instance's
+/// liberty cell must be a buffer or an inverter (else 0); its first input-signal terminal (INPUT
+/// or INOUT, not supply, in the master's terminal order) with a net (none → 0); a net the router
+/// already holds gives its criticality, otherwise the walk continues from it.
+pub fn upstream_criticality(db: &Db, opts: &RouteOptions, cugr: &Cugr, index: &std::collections::HashMap<String, usize>, net: &str, mut trace: Option<&mut Vec<String>>) -> Res<f32> {
+    const MAX_UPSTREAM_HOPS: usize = 8;
+    let Some(timing) = &opts.timing else { return Ok(0.0) };
+    let slices = opts.scenes.slices(timing);
+    let link: &[vyges_sta::liberty::Library] = slices.get(opts.scenes.link).copied().unwrap_or(&[]);
+    let cell = |name: &str| link.iter().find_map(|l| l.cells.get(name));
+    let supply = |master: &str, term: &str| -> Res<bool> {
+        Ok(db.master_mterms(master)?.iter().any(|(n, sig)| n == term && (sig == "POWER" || sig == "GROUND")))
+    };
+    let mut current = net.to_string();
+    for hop in 0..MAX_UPSTREAM_HOPS {
+        let mut driver = None;
+        for iterm in db.net_iterms(&current) {
+            let Some((inst, term)) = iterm.rsplit_once('/') else { continue };
+            let master = db.inst_get_master(inst);
+            let io = db.master_mterm_io(&master)?;
+            if io.iter().any(|(n, t)| n == term && t == "OUTPUT") && !supply(&master, term)? {
+                driver = Some((inst.to_string(), master));
+                break;
+            }
+        }
+        let Some((inst, master)) = driver else { return Ok(0.0) };
+        match cell(&master) {
+            Some(c) if c.is_buffer() || c.is_inverter() => {}
+            _ => return Ok(0.0),
+        }
+        let mut input_net = None;
+        for (term, io) in db.master_mterm_io(&master)? {
+            if (io == "INPUT" || io == "INOUT") && !supply(&master, &term)? {
+                let n = db.iterm_get_net(&inst, &term);
+                if !n.is_empty() {
+                    input_net = Some(n);
+                    break;
+                }
+            }
+        }
+        let Some(input) = input_net else { return Ok(0.0) };
+        if let Some(&k) = index.get(&input) {
+            let c = cugr.nets[k].criticality;
+            if let Some(t) = trace.as_deref_mut() {
+                t.push(format!("VYGD|upstream|{net}|{hop}|{:08x}", c.to_bits()));
+            }
+            return Ok(c);
+        }
+        current = input;
+    }
+    Ok(0.0)
+}
+
 /// `hasTiming` (OpenROAD #12450, in the b6cfa691 pin): a liberty library AND at least one clock in
 /// the constraints — a library alone no longer makes CUGR timing driven.
 pub fn has_timing(opts: &RouteOptions) -> bool {
@@ -397,7 +454,9 @@ pub fn route_cugr(db: &mut Db, opts: &RouteOptions, call: usize, stt: SteinerBui
             (Some(Some(sorts)), _) => ci.cugr.sort_slacks = Some(sorts.clone()),
             (_, Some(stage1)) => {
                 ci.cugr.sort_slacks = Some(vec![stage1]);
-                ci.cugr.slack_source = timer_slack_source(db, opts)?;
+                let (source, held) = timer_slack_source(db, opts)?;
+                ci.cugr.slack_source = source;
+                ci.cugr.held_parasitics = held;
             }
             _ => return Err(format!("cugr: no captured slacks for CUGR call {call} — not modelled").into()),
         }
@@ -601,16 +660,15 @@ pub fn cugr_guides(db: &mut Db, opts: &RouteOptions, cugr: &Cugr, clock_nets: &B
 /// read. With none in the database (the only case modelled) no pin moves. A saved CUGR guide is
 /// never marked congested (`saveGuides`: `&& !use_cugr_`), so a congested guide changes nothing.
 ///
-/// ⛔ Refused rather than guessed: access points in the database, a clock with a liberty library
-/// (the timer's slacks), a detail-routed net (`makeRouteFromWires`), a guide on a net the global
-/// router does not know (GRT-0127), and a route on a net CUGR does not hold (`restoreNetRoute`
-/// re-admits it).
+/// With timing, every net starts at criticality 0 and slack 0 (a fresh router); the next
+/// incremental route reads the timer on the parasitics the script left (placement, or none).
+///
+/// ⛔ Refused rather than guessed: access points in the database, a detail-routed net
+/// (`makeRouteFromWires`), a guide on a net the global router does not know (GRT-0127), and a
+/// route on a net CUGR does not hold (`restoreNetRoute` re-admits it).
 pub fn restore_cugr_for_repair(db: &mut Db, opts: &RouteOptions, mut trace: Option<&mut Vec<String>>) -> Res<(Cugr, CugrGuides)> {
     if db.block_access_point_count()? > 0 {
         return Err("cugr: pin access points in the database — ensurePinsPositions' access-point branch is not modelled".into());
-    }
-    if opts.liberty.is_some() && !opts.clock_sources.is_empty() {
-        return Err("cugr: a clock with a liberty library — the critical-net slacks are not modelled".into());
     }
     // 1. loadGuidesFromDB
     let t = crate::global_route::setup_tech(db, opts)?;
@@ -741,7 +799,7 @@ pub fn restore_cugr_for_repair(db: &mut Db, opts: &RouteOptions, mut trace: Opti
 ///     INCREMENTALLY: a change no larger than fuzzy equality does not re-time the fanout, so a
 ///     value it does not reach stays as the last read left it — where a full timing would move
 ///     it by a few ulps, and decide a later ranking differently.
-fn timer_slack_source(db: &mut Db, opts: &RouteOptions) -> Res<super::SlackSource> {
+fn timer_slack_source(db: &mut Db, opts: &RouteOptions) -> Res<(super::SlackSource, super::HeldParasitics)> {
     use crate::parasitics::{estimate_net, NetParasitics, PinAttach, PinGridLocation, Segment};
     let timing = opts.timing.clone().ok_or("cugr: no timer")?;
     let scenes = opts.scenes.clone();
@@ -788,10 +846,11 @@ fn timer_slack_source(db: &mut Db, opts: &RouteOptions) -> Res<super::SlackSourc
     let net_pins: std::collections::HashMap<String, Vec<String>> = netlist.nets.iter().map(|n| (n.name.clone(), n.pins.iter().map(|c| netlist.pin_name(c)).collect())).collect();
     // The reference's one timer (one per scene) and one parasitics store, kept across the reads.
     let mut timer = crate::timer::HeldTimers::default();
-    let mut par: std::collections::BTreeMap<String, crate::parasitics::Network> = std::collections::BTreeMap::new();
+    let held = std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::<String, crate::parasitics::Network>::new()));
+    let held_out = super::HeldParasitics(Some(held.clone()));
     // `timer_trace`: each read appended as `C <read> 0 <net> <bits>` (stage 1 is read 0).
     let (trace, mut reads) = (opts.timer_trace.clone(), 1usize);
-    let read = move |cugr: &Cugr, refresh: &super::SlackRefresh| -> Result<std::collections::BTreeMap<String, f32>, String> {
+    let read = move |cugr: &Cugr, refresh: &super::SlackRefresh| -> Result<super::TimerRead, String> {
         if !moved {
             for net in &cugr.nets {
                 if let Some((pins, _)) = nets.get_mut(&net.name) {
@@ -821,6 +880,7 @@ fn timer_slack_source(db: &mut Db, opts: &RouteOptions) -> Res<super::SlackSourc
             let np = NetParasitics { name: &net.name, route: &segs, pins: &pins, net_min_layer: min_routing_layer, min_routing_layer, ndr_width: widths.as_ref(), attach: PinAttach::Routed };
             Some(estimate_net(&np, &rc))
         };
+        let mut par = held.borrow_mut();
         match refresh {
             super::SlackRefresh::Full | super::SlackRefresh::Incremental => {
                 par.clear();
@@ -851,7 +911,50 @@ fn timer_slack_source(db: &mut Db, opts: &RouteOptions) -> Res<super::SlackSourc
             }
         }
         reads += 1;
-        Ok(m)
+        Ok((m, None))
+    };
+    Ok((super::SlackSource(Some(std::rc::Rc::new(std::cell::RefCell::new(read)))), held_out))
+}
+
+/// The timer an incremental route reads (`refreshNetSlacks`, OpenROAD #12450): no estimate — the
+/// parasitic networks the timer holds are those the last full route left (else the placement
+/// estimate's, else none), on the netlist as edited since.
+///
+/// Upstream rules (OpenSTA `ConcreteParasiticNetwork::disconnectPin`, reached from
+/// `Sta::disconnectPinBefore`): a pin taken off a net leaves its node in the net's network as a
+/// plain subnode, devices and capacitance kept; a pin connected since has no node; a new net has
+/// no network. The estimator's own callbacks only mark nets for a later estimate, which no
+/// incremental route asks for.
+fn incremental_slack_source(db: &Db, opts: &RouteOptions, cugr: &Cugr) -> Res<super::SlackSource> {
+    use vyges_sta::graph::NetParasitics;
+    let timing = opts.timing.clone().ok_or("cugr: no timer")?;
+    let scenes = opts.scenes.clone();
+    let netlist = std::sync::Arc::new(crate::timer::netlist(db));
+    let pin_ids = crate::timer::pin_ids(db, &netlist)?;
+    let mut par: std::collections::HashMap<String, NetParasitics> = match &cugr.held_parasitics.0 {
+        Some(h) => h.borrow().iter().map(|(n, net)| (n.clone(), crate::timer::timer_network(n, net))).collect(),
+        None => match &opts.placement_networks {
+            Some(nets) if opts.placement_parasitics => nets.iter().map(|(n, g)| (n.clone(), crate::timer::placement_network(n, g))).collect(),
+            _ => std::collections::HashMap::new(),
+        },
+    };
+    let current: std::collections::HashMap<String, std::collections::HashSet<String>> = netlist.nets.iter().map(|n| (n.name.clone(), n.pins.iter().map(|c| netlist.pin_name(c)).collect())).collect();
+    par.retain(|n, _| current.contains_key(n));
+    for (net, np) in par.iter_mut() {
+        let pins = &current[net];
+        let mut next = np.node_names.len();
+        for name in np.node_names.iter_mut() {
+            // A pin node is named by its pin ("inst/term" or the port); a route point "net:i".
+            let is_point = name.strip_prefix(net.as_str()).is_some_and(|r| r.starts_with(':'));
+            if !is_point && !pins.contains(name) {
+                next += 1;
+                *name = format!("{net}:{next}");
+            }
+        }
+    }
+    let read = move |_: &Cugr, _: &super::SlackRefresh| -> Result<super::TimerRead, String> {
+        let (m, worst) = crate::timer::net_slacks_and_worst_on(&timing, &scenes, &netlist, &pin_ids, &par)?;
+        Ok((m.into_iter().collect(), Some(worst)))
     };
     Ok(super::SlackSource(Some(std::rc::Rc::new(std::cell::RefCell::new(read)))))
 }
@@ -908,9 +1011,7 @@ pub fn update_dirty_routes_cugr(
     use crate::findrouting::{add_remaining_guides, RemainingNet};
     // updateDirtyRoutesCugr starts with `cugr_->setVerbose(false)`: no stage report on this path.
     cugr.verbose = false;
-    if opts.liberty.is_some() && !opts.clock_sources.is_empty() {
-        return Err("cugr: an incremental route of a clocked liberty design reads the timer's slacks — not modelled".into());
-    }
+    let timed = has_timing(opts);
     let t = crate::global_route::setup_tech(db, opts)?;
     let db: &Db = db;
     let all = read_nets(db);
@@ -957,11 +1058,19 @@ pub fn update_dirty_routes_cugr(
                     let widths = net_ndr_widths(db, name, cugr.grid.num_layers)?;
                     cugr.update_net(k, pins, range, &drivers[fi], ndr, widths, &mut queued).map_err(|e| format!("cugr: {e:?}"))?;
                     cugr.nets[k].slack = cg.slack;
+                    if let Some(tr) = trace.as_deref_mut() {
+                        tr.push(format!("VYGD|carry|updateNet|old|{name}|{:08x}", cugr.nets[k].criticality.to_bits()));
+                    }
                 }
                 None => {
                     if let Some(k) = updated {
                         let widths = net_ndr_widths(db, name, cugr.grid.num_layers)?;
-                        cugr.add_net(k, &drivers[fi], ndr, widths, &mut queued).map_err(|e| format!("cugr: {e:?}"))?;
+                        let criticality = upstream_criticality(db, opts, cugr, &index, name, trace.as_deref_mut())?;
+                        let is_clock = db.net_sigtype(name) == "CLOCK";
+                        cugr.add_net(k, &drivers[fi], ndr, widths, criticality, is_clock, &mut queued).map_err(|e| format!("cugr: {e:?}"))?;
+                        if let Some(tr) = trace.as_deref_mut() {
+                            tr.push(format!("VYGD|carry|updateNet|new|{name}|{:08x}", criticality.to_bits()));
+                        }
                         cugr.nets[k].slack = cg.slack;
                         cg.alphas.push(crate::global_route::net_steiner_alpha(db, opts, name)?);
                         index.insert(name.clone(), k);
@@ -973,6 +1082,12 @@ pub fn update_dirty_routes_cugr(
             // `else if (!restored)`: CUGR keeps the net's previous pins, so it must not reroute it.
             cugr.mark_net_stale(index.get(name).copied(), trace.as_deref_mut());
         }
+    }
+    if timed && !queued.is_empty() {
+        // The rerouted nets' pin caps and the timer on the edited netlist (refreshNetSlacks: no
+        // estimate, the parasitics as the last route left them).
+        cugr.pin_loads = pin_loads(db, opts, cugr)?;
+        cugr.slack_source = incremental_slack_source(db, opts, cugr)?;
     }
     let moved = cugr.route_incremental(queued, cg.iterations, &cg.alphas, stt, log, trace).map_err(|e| format!("cugr: {e:?}"))?;
     // findRoutingCugr: each net the relief moved that the router holds (`db_net_map_`) is

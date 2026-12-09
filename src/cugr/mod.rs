@@ -145,6 +145,9 @@ pub struct Cugr {
     /// The timer itself, asked at each `updateNetSlacks` on the routes as they stand (instead of a
     /// capture).
     pub slack_source: SlackSource,
+    /// The parasitic networks the timer holds after this router's last read (the full route's
+    /// global-route estimates), for an incremental route's timer on the edited netlist.
+    pub held_parasitics: HeldParasitics,
     /// `full_slack_update_done_`: this route's full parasitics estimate has run.
     pub full_slack_update_done: bool,
     /// `parasitics_dirty_nets_`: the nets rerouted since the last refresh, as collected.
@@ -175,7 +178,27 @@ pub enum SlackRefresh {
 }
 
 /// Every net's slack, by name, from the timer at one `updateNetSlacks`.
-pub type SlackFn = dyn FnMut(&Cugr, &SlackRefresh) -> Result<std::collections::BTreeMap<String, f32>, String>;
+/// A timer read: every net's slack by name, and the timer's own worst slack
+/// (`Sta::worstSlack(max)`) where the read computed it.
+pub type TimerRead = (std::collections::BTreeMap<String, f32>, Option<f32>);
+pub type SlackFn = dyn FnMut(&Cugr, &SlackRefresh) -> Result<TimerRead, String>;
+
+/// The timer's parasitic store as a full route left it, by net: shared with the route's timer, and
+/// invisible to the router's own comparisons.
+#[derive(Clone, Default)]
+pub struct HeldParasitics(pub Option<std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, crate::parasitics::Network>>>>);
+
+impl std::fmt::Debug for HeldParasitics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HeldParasitics({})", self.0.as_ref().map_or(0, |p| p.borrow().len()))
+    }
+}
+
+impl PartialEq for HeldParasitics {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
 
 /// The timer as the router holds it: shared, and invisible to the router's own comparisons.
 #[derive(Clone, Default)]
@@ -336,33 +359,42 @@ impl Cugr {
     /// from the timer (`updateNetSlacks`, the next captured call), the criticalities updated on
     /// those slacks, then — outside an incremental route — every net of criticality 0 demoted.
     pub fn update_critical_nets(&mut self, stage: i32, mut trace: Option<&mut Vec<String>>) -> Result<(), StageError> {
-        let refresh = self.take_slack_refresh();
-        if let Some(t) = trace.as_deref_mut() {
-            trace::slack_refresh(t, self.raw_done, &refresh);
-        }
-        let incremental_worst = match &self.raw_slacks {
-            Some(raw) => {
-                let m = raw.get(self.raw_done).ok_or_else(|| StageError::Slacks(format!("no captured timer slacks for update {}", self.raw_done)))?;
-                for n in &mut self.nets {
-                    n.slack = *m.get(&n.name).ok_or_else(|| StageError::Slacks(format!("net {} has no captured timer slack in update {}", n.name, self.raw_done)))?;
-                }
-                m.values().copied().fold(0.0f32, f32::min)
-            }
-            None => {
-                let Some(src) = self.slack_source.0.clone() else { return Ok(()) };
-                let m = (src.borrow_mut())(self, &refresh).map_err(StageError::Slacks)?;
-                for n in &mut self.nets {
-                    n.slack = *m.get(&n.name).ok_or_else(|| StageError::Slacks(format!("net {} is not in the timing netlist", n.name)))?;
-                }
-                m.values().copied().fold(0.0f32, f32::min)
-            }
-        };
-        self.raw_done += 1;
-        self.update_criticality(Some(incremental_worst), stage, trace.as_deref_mut());
+        let worst = self.read_net_slacks(trace.as_deref_mut())?;
+        let Some(worst) = worst else { return Ok(()) };
+        self.update_criticality(Some(worst), stage, trace.as_deref_mut());
         if self.incremental_candidates.is_none() {
             self.demote_non_critical_nets(stage, trace);
         }
         Ok(())
+    }
+
+    /// `updateNetSlacks`: one timer read — the next captured call, or the timer itself — setting
+    /// every net's slack; in an incremental route (`refreshNetSlacks`) only the rerouted nets',
+    /// the others keeping what the last route left. Returns the timer's worst slack (over every
+    /// net it answered), or `None` with no timer to read.
+    fn read_net_slacks(&mut self, trace: Option<&mut Vec<String>>) -> Result<Option<f32>, StageError> {
+        let refresh = self.take_slack_refresh();
+        if let Some(t) = trace {
+            trace::slack_refresh(t, self.raw_done, &refresh);
+        }
+        let (m, timer_worst) = match &self.raw_slacks {
+            Some(raw) => (raw.get(self.raw_done).cloned().ok_or_else(|| StageError::Slacks(format!("no captured timer slacks for update {}", self.raw_done)))?, None),
+            None => {
+                let Some(src) = self.slack_source.0.clone() else { return Ok(None) };
+                let mut read = src.borrow_mut();
+                read(self, &refresh).map_err(StageError::Slacks)?
+            }
+        };
+        let read: Vec<usize> = match &self.incremental_candidates {
+            Some(c) => c.clone(),
+            None => (0..self.nets.len()).collect(),
+        };
+        for k in read {
+            let n = &mut self.nets[k];
+            n.slack = *m.get(&n.name).ok_or_else(|| StageError::Slacks(format!("net {} has no timer slack in read {}", n.name, self.raw_done)))?;
+        }
+        self.raw_done += 1;
+        Ok(Some(timer_worst.unwrap_or_else(|| m.values().copied().fold(0.0f32, f32::min))))
     }
 
     /// `updateCriticality` (OpenROAD #12450, in the b6cfa691 pin).
@@ -424,7 +456,15 @@ impl Cugr {
 
     /// `setInitialNetSlacks` (stage 1, with timing): every net's slack from the timer's first read
     /// — the per-sort capture's or the computed stage-1 map — then the criticalities on them.
-    pub fn set_initial_net_slacks(&mut self, order: &[usize], trace: Option<&mut Vec<String>>) -> Result<(), StageError> {
+    ///
+    /// Upstream rule: in an incremental route only the rerouted nets are read again
+    /// (`refreshNetSlacks`), and the worst slack is the timer's.
+    pub fn set_initial_net_slacks(&mut self, order: &[usize], mut trace: Option<&mut Vec<String>>) -> Result<(), StageError> {
+        if self.incremental_candidates.is_some() {
+            let worst = self.read_net_slacks(trace.as_deref_mut())?;
+            self.update_criticality(worst, 1, trace);
+            return Ok(());
+        }
         self.take_sort_slacks(order)?;
         self.update_criticality(None, 1, trace);
         Ok(())
@@ -1078,8 +1118,12 @@ impl Cugr {
     /// adopted flag), the net rebuilt from `net_facts` as new — no preferred access points, slack
     /// 0 — with its rule's factors, kept at 1 if it was soft-demoted; queued for the next route.
     #[allow(clippy::too_many_arguments)]
+    ///
+    /// Upstream rule (OpenROAD #12450): the net keeps its peak criticality (an incremental route
+    /// has no critical-net stage to win it back); its pin caps are read again for the new pins.
     pub fn update_net(&mut self, k: usize, pins: Vec<design::CugrPin>, layer_range: design::LayerRange, driver_term: &str, ndr_costs: Vec<f64>, ndr_widths: Vec<i32>, queue: &mut Vec<usize>) -> Result<(), StageError> {
         let was_soft = self.nets[k].soft_ndr;
+        let (criticality, is_clock) = (self.nets[k].criticality, self.nets[k].is_clock_sig);
         if self.nets[k].routing_tree.is_some() {
             let mut commits = Vec::new();
             self.commit_net(k, true, &mut commits)?;
@@ -1087,6 +1131,8 @@ impl Cugr {
         self.design.nets[k].pins = pins;
         self.design.nets[k].layer_range = layer_range;
         let mut n = grnet::GrNet::new(&self.design.nets[k], driver_term, &self.grid).map_err(|e| StageError::Maze(format!("{e:?}")))?;
+        n.criticality = criticality;
+        n.is_clock_sig = is_clock;
         n.ndr_costs = ndr_costs;
         n.ndr_widths = ndr_widths;
         if was_soft {
@@ -1099,12 +1145,16 @@ impl Cugr {
 
     /// `CUGR::updateNet`'s branch for a net CUGR does not hold: the design appended it at `k`
     /// ([`design::Design::update_net`]); its GRNet is appended too, with its rule's factors, and
-    /// queued.
-    pub fn add_net(&mut self, k: usize, driver_term: &str, ndr_costs: Vec<f64>, ndr_widths: Vec<i32>, queue: &mut Vec<usize>) -> Result<(), StageError> {
+    /// queued. It starts at `criticality`: the reference's `upstreamCriticality` (OpenROAD
+    /// #12450), the criticality of the net it was split from through buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_net(&mut self, k: usize, driver_term: &str, ndr_costs: Vec<f64>, ndr_widths: Vec<i32>, criticality: f32, is_clock: bool, queue: &mut Vec<usize>) -> Result<(), StageError> {
         if k != self.nets.len() {
             return Err(StageError::Maze(format!("cugr: a new net at {k} with {} held — not aligned", self.nets.len())));
         }
         let mut n = grnet::GrNet::new(&self.design.nets[k], driver_term, &self.grid).map_err(|e| StageError::Maze(format!("{e:?}")))?;
+        n.criticality = criticality;
+        n.is_clock_sig = is_clock;
         n.ndr_costs = ndr_costs;
         n.ndr_widths = ndr_widths;
         self.nets.push(n);
@@ -1166,7 +1216,7 @@ pub fn init(facts: &DesignFacts, driver_terms: &[String], min_routing_layer: i32
         .map(|n| GrNet::new(n, &driver_terms[n.facts_index], &grid))
         .collect::<Result<Vec<_>, _>>()
         .map_err(InitError::Grid)?;
-    Ok(Cugr { constants, design, grid, nets, cost_multiplier: 1.0, sort_slacks: None, sorts_done: 0, incremental_candidates: None, has_timing: false, pin_loads: std::collections::HashMap::new(), verbose: false, raw_slacks: None, raw_done: 0, slack_source: SlackSource::default(), full_slack_update_done: false, parasitics_dirty_nets: Vec::new(), overflow_baseline: Vec::new(), relief_kept: None })
+    Ok(Cugr { constants, design, grid, nets, cost_multiplier: 1.0, sort_slacks: None, sorts_done: 0, incremental_candidates: None, has_timing: false, pin_loads: std::collections::HashMap::new(), verbose: false, raw_slacks: None, raw_done: 0, slack_source: SlackSource::default(), held_parasitics: HeldParasitics::default(), full_slack_update_done: false, parasitics_dirty_nets: Vec::new(), overflow_baseline: Vec::new(), relief_kept: None })
 }
 
 #[cfg(test)]
@@ -1519,6 +1569,51 @@ mod tests {
     // Upstream rule (CUGR `updateNet`): the net is rebuilt from its new pins with its rule's
     // factors, but a net marked soft-NDR STAYS soft (its factors back to 1), and it is queued.
     // No corpus net is soft-NDR when diodes land.
+    // Upstream rules (CUGR::updateNet, OpenROAD #12450): a rebuilt net keeps its peak criticality
+    // and reads its pin caps again; a new net starts at the criticality it is given
+    // (upstreamCriticality).
+    #[test]
+    fn a_rebuilt_net_keeps_its_criticality_and_a_new_one_takes_the_upstream() {
+        let mut c = router();
+        let range = design::LayerRange { min_layer: 1, max_layer: 2 };
+        c.design.nets.push(design::CugrNet { index: 0, name: "n".into(), pins: Vec::new(), layer_range: range, facts_index: 0 });
+        let mut n = net_with(GrTree::default(), &[]);
+        n.routing_tree = None;
+        n.criticality = 0.75;
+        n.pin_caps = vec![1.0, 2.0];
+        n.driver_resistance = 5.0;
+        c.nets = vec![n];
+        let mut queue = Vec::new();
+        c.update_net(0, Vec::new(), range, "", vec![1.0; 3], Vec::new(), &mut queue).unwrap();
+        assert_eq!(c.nets[0].criticality, 0.75);
+        assert!(c.nets[0].pin_caps.is_empty() && c.nets[0].driver_resistance == 0.0, "caps follow the new pins");
+        c.design.nets.push(design::CugrNet { index: 1, name: "m".into(), pins: Vec::new(), layer_range: range, facts_index: 1 });
+        c.add_net(1, "", vec![1.0; 3], Vec::new(), 0.5, false, &mut queue).unwrap();
+        assert_eq!(c.nets[1].criticality, 0.5);
+    }
+
+    // Upstream rules (CUGR::refreshNetSlacks / updateCriticality in an incremental route, OpenROAD
+    // #12450): only the rerouted nets read the timer; the worst slack is the timer's own (here
+    // -4, an endpoint below every net's), not the least net slack; nothing is demoted.
+    #[test]
+    fn an_incremental_read_refreshes_only_the_rerouted_nets() {
+        let mut c = router();
+        c.nets = vec![critical_candidate(-1.0), critical_candidate(-2.0), critical_candidate(3.0)];
+        for (k, n) in c.nets.iter_mut().enumerate() {
+            n.index = k;
+            n.name = format!("n{k}");
+            n.pin_access_points = vec![Vec::new(); 2];
+        }
+        c.incremental_candidates = Some(vec![2]);
+        let read = |cu: &Cugr, _: &SlackRefresh| -> Result<TimerRead, String> {
+            Ok((cu.nets.iter().zip([-1.0f32, -2.0, -1.0]).map(|(n, s)| (n.name.clone(), s)).collect(), Some(-4.0)))
+        };
+        c.slack_source = SlackSource(Some(std::rc::Rc::new(std::cell::RefCell::new(read))));
+        c.update_critical_nets(3, None).unwrap();
+        let got: Vec<(f32, f32)> = c.nets.iter().map(|n| (n.slack, n.criticality)).collect();
+        assert_eq!(got, vec![(-1.0, 0.25), (-2.0, 0.5), (-1.0, 0.25)]);
+    }
+
     #[test]
     fn update_net_keeps_soft_ndr() {
         let mut c = router();
@@ -1598,9 +1693,9 @@ mod tests {
         }
         let asked: std::rc::Rc<std::cell::RefCell<Vec<SlackRefresh>>> = std::rc::Rc::default();
         let seen = asked.clone();
-        let read = move |cu: &Cugr, r: &SlackRefresh| -> Result<std::collections::BTreeMap<String, f32>, String> {
+        let read = move |cu: &Cugr, r: &SlackRefresh| -> Result<TimerRead, String> {
             seen.borrow_mut().push(r.clone());
-            Ok(cu.nets.iter().map(|n| (n.name.clone(), -1.0)).collect())
+            Ok((cu.nets.iter().map(|n| (n.name.clone(), -1.0)).collect(), None))
         };
         c.slack_source = SlackSource(Some(std::rc::Rc::new(std::cell::RefCell::new(read))));
         c.update_critical_nets(2, None).unwrap();
@@ -1630,9 +1725,9 @@ mod tests {
         c.pin_loads.insert("I:v0/A".into(), (2e-15, 80.0));
         let reads = std::rc::Rc::new(std::cell::RefCell::new(vec![[-1.0f32, -4.0, 2.0, 3.0], [1.0, -2.0, 2.0, 3.0]]));
         let r = reads.clone();
-        let read = move |cu: &Cugr, _: &SlackRefresh| -> Result<std::collections::BTreeMap<String, f32>, String> {
+        let read = move |cu: &Cugr, _: &SlackRefresh| -> Result<TimerRead, String> {
             let v = r.borrow_mut().remove(0);
-            Ok(cu.nets.iter().zip(v).map(|(n, s)| (n.name.clone(), s)).collect())
+            Ok((cu.nets.iter().zip(v).map(|(n, s)| (n.name.clone(), s)).collect(), None))
         };
         c.slack_source = SlackSource(Some(std::rc::Rc::new(std::cell::RefCell::new(read))));
         c.update_critical_nets(2, None).unwrap();
