@@ -339,6 +339,22 @@ fn a_transition_tile_keeps_one_track() {
     assert_eq!((e.h3[0].cap, e.h3[1].cap), (1, 2), "floor(0.5) → 1; floor(2.5) = 2");
 }
 
+/// Upstream rule (`adjustTransitionLayers`, OpenROAD #12439 in the b6cfa691 pin): a transition tile
+/// in the grid's last column (horizontal layer) has no edge inside the grid and is left alone; so
+/// is a tile outside the grid.
+#[test]
+fn a_transition_tile_without_an_edge_in_the_grid_is_skipped() {
+    let mut e = small_grid();
+    let before = e.h3.clone();
+    adjust_tile_set(&mut e, &BTreeSet::from([(3, 0), (-1, 1), (0, 4)]), 1, Some(Direction::Horizontal));
+    assert_eq!(e.h3, before, "x = x_grid - 1, x < 0 and y = y_grid are all skipped");
+    adjust_tile_set(&mut e, &BTreeSet::from([(2, 0)]), 1, Some(Direction::Horizontal));
+    assert_eq!(e.h3[2].cap, 5, "the last in-grid edge is still halved");
+    let before = e.v3.clone();
+    adjust_tile_set(&mut e, &BTreeSet::from([(0, 3)]), 1, Some(Direction::Vertical));
+    assert_eq!(e.v3, before, "y = y_grid - 1 on a vertical layer");
+}
+
 /// ⛔ An INCREASE takes the 2D edge's reduction down by the increase, CLAMPED at 0 (`addRedH`:
 /// `max(red + delta, 0)`). No corpus increase exceeds the 2D reduction.
 #[test]

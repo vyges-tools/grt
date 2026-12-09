@@ -327,10 +327,20 @@ fn add_vertical_adjustments(e: &mut RouterEdges, first: (i32, i32), last: (i32, 
     }
 }
 
-/// `adjustTileSet`: halve each tile's edge on a transition layer — `floor(float cap * 0.5)`, at
-/// least 1 where there was capacity.
+/// `adjustTransitionLayers`' per-tile halving: each tile's edge on a transition layer —
+/// `floor(float cap * 0.5)`, at least 1 where there was capacity.
+///
+/// Upstream rule (OpenROAD #12439, in the b6cfa691 pin): only tiles whose edge lies inside the
+/// grid are adjusted — x in `[0, x_grid - 1)` and y in `[0, y_grid)` on a horizontal layer,
+/// x in `[0, x_grid)` and y in `[0, y_grid - 1)` otherwise. Before, a tile in the last column
+/// (row) halved the edge leading out of the grid.
 pub fn adjust_tile_set(e: &mut RouterEdges, tiles: &BTreeSet<(i32, i32)>, layer: i32, direction: Option<Direction>) {
+    let horizontal = direction == Some(Direction::Horizontal);
+    let (x_lim, y_lim) = if horizontal { (e.x_grid - 1, e.y_grid) } else { (e.x_grid, e.y_grid - 1) };
     for &(x, y) in tiles {
+        if x < 0 || y < 0 || x >= x_lim || y >= y_lim {
+            continue;
+        }
         let (ex, ey) = if direction == Some(Direction::Horizontal) { (x + 1, y) } else { (x, y + 1) };
         let edge_cap = e.get_edge_capacity(x, y, ex, ey, layer) as f32;
         let mut new_cap = (edge_cap as f64 * 0.5).floor() as i32;
