@@ -2299,8 +2299,17 @@ fn run(job: &Value) -> Result<Value, Fail> {
                         return Err(Fail::Refused(format!("odb {op} inside an incremental bracket is not modelled")));
                     }
                     "inst_set_location" => {
-                        let (x, y) = (step["x"].as_i64().ok_or_else(|| err("x"))? as i32, step["y"].as_i64().ok_or_else(|| err("y"))? as i32);
                         let inst = s("inst")?;
+                        // `lassign [$inst getLocation] x y; $inst setLocation $x [expr {$y + d}]`:
+                        // `dx`/`dy` move it from where it stands (`getLocation`, its box's corner).
+                        let at = |k: &str, d: &str, here: i32| -> Result<i32, Fail> {
+                            match (step[k].as_i64(), step[d].as_i64()) {
+                                (Some(v), _) => Ok(v as i32),
+                                (None, Some(dv)) => Ok(here + dv as i32),
+                                _ => Err(err(k)),
+                            }
+                        };
+                        let (x, y) = (at("x", "dx", db.inst_get_location_x(inst))?, at("y", "dy", db.inst_get_location_y(inst))?);
                         let before = (db.inst_get_placement_status(inst), db.inst_get_origin_x(inst), db.inst_get_origin_y(inst));
                         db.inst_set_location(inst, x, y).map_err(err)?;
                         // A move that reaches the callbacks fires `inDbPostMoveInst` →
