@@ -151,6 +151,9 @@ pub struct Cugr {
     /// Every terminal disconnected from a net since this router was made, in order (net, pin as
     /// the timer names it): the edits `disconnectPin` replays on the held networks.
     pub disconnected_pins: Vec<(String, String)>,
+    /// `incremental_congestion_report_pending_`: an incremental update rerouted nets since the
+    /// last [`report_incremental_congestion`].
+    pub incremental_congestion_report_pending: bool,
     /// `full_slack_update_done_`: this route's full parasitics estimate has run.
     pub full_slack_update_done: bool,
     /// `parasitics_dirty_nets_`: the nets rerouted since the last refresh, as collected.
@@ -891,6 +894,24 @@ pub fn report_rrr_stopped(i: i32, log: &mut dyn crate::log::Sink) {
     log.info("GRT", 124, format!("Iterative RRR stopped after iteration {i}: the last {RRR_MAX_STAGNANT_PASSES} iterations each removed less than {RRR_MIN_PASS_IMPROVEMENT:.0} track of overflow."));
 }
 
+/// `reportIncrementalCongestion`, at the end of an incremental scope (`endIncremental`, the
+/// antenna repair's `IncrementalGRoute`): GRT-0128 when the route left overflow. Returns whether
+/// it warned (the global router is then congested).
+///
+/// Upstream rules: it reports once per pending update — an incremental CUGR update that rerouted
+/// at least one net (the relief's moved nets included) sets the report pending, the report clears
+/// it — and only with CUGR's total overflow (`totalOverflow`, summed over the layers) above 0.
+pub fn report_incremental_congestion(cugr: &mut Cugr, log: &mut dyn crate::log::Sink) -> bool {
+    if !std::mem::take(&mut cugr.incremental_congestion_report_pending) {
+        return false;
+    }
+    let congested = cugr.grid.total_overflow() > 0;
+    if congested {
+        log.warn("GRT", 128, "Incremental global routing finished with congestion. Check the congestion regions in the DRC Viewer.");
+    }
+    congested
+}
+
 /// `iterativeRRR`, each round after the cost multiplier is raised and before its maze pass: with
 /// `verbose_`, GRT-0117 names the round and the round limit (`congestion_iterations_`). Both
 /// values are loop counters — nothing a stage computed.
@@ -1219,7 +1240,7 @@ pub fn init(facts: &DesignFacts, driver_terms: &[String], min_routing_layer: i32
         .map(|n| GrNet::new(n, &driver_terms[n.facts_index], &grid))
         .collect::<Result<Vec<_>, _>>()
         .map_err(InitError::Grid)?;
-    Ok(Cugr { constants, design, grid, nets, cost_multiplier: 1.0, sort_slacks: None, sorts_done: 0, incremental_candidates: None, has_timing: false, pin_loads: std::collections::HashMap::new(), verbose: false, raw_slacks: None, raw_done: 0, slack_source: SlackSource::default(), held_parasitics: HeldParasitics::default(), disconnected_pins: Vec::new(), full_slack_update_done: false, parasitics_dirty_nets: Vec::new(), overflow_baseline: Vec::new(), relief_kept: None })
+    Ok(Cugr { constants, design, grid, nets, cost_multiplier: 1.0, sort_slacks: None, sorts_done: 0, incremental_candidates: None, has_timing: false, pin_loads: std::collections::HashMap::new(), verbose: false, raw_slacks: None, raw_done: 0, slack_source: SlackSource::default(), held_parasitics: HeldParasitics::default(), disconnected_pins: Vec::new(), incremental_congestion_report_pending: false, full_slack_update_done: false, parasitics_dirty_nets: Vec::new(), overflow_baseline: Vec::new(), relief_kept: None })
 }
 
 #[cfg(test)]
@@ -1398,6 +1419,26 @@ mod tests {
         c.grid.graph_edges[2][1][1].demand -= 3.0;
         c.grid.graph_edges[2][2][1].demand += 0.5;
         assert!((c.sum_added_overflow(&[(2, 1, 1), (2, 2, 1)]) - 0.5).abs() < 1e-12);
+    }
+
+    // Upstream rule (`reportIncrementalCongestion`): GRT-0128 once per incremental update that
+    // rerouted nets (the pending flag), and only with CUGR overflow left; the report clears the flag.
+    #[test]
+    fn grt_0128_reports_a_pending_incremental_route_with_overflow_once() {
+        let mut c = router();
+        let mut log: Vec<crate::log::Msg> = Vec::new();
+        c.incremental_congestion_report_pending = true;
+        assert!(!report_incremental_congestion(&mut c, &mut log), "no overflow, no warning");
+        assert!(log.is_empty() && !c.incremental_congestion_report_pending, "the report clears the flag");
+        let l = c.grid.min_routing_layer;
+        let cap = c.grid.graph_edges[l][0][0].capacity;
+        c.grid.graph_edges[l][0][0].demand = cap + 2.0;
+        assert!(c.grid.total_overflow() > 0);
+        assert!(!report_incremental_congestion(&mut c, &mut log), "nothing pending, no warning");
+        c.incremental_congestion_report_pending = true;
+        assert!(report_incremental_congestion(&mut c, &mut log));
+        assert!(!report_incremental_congestion(&mut c, &mut log), "once");
+        assert_eq!(log.iter().map(|m| m.line()).collect::<Vec<_>>(), vec!["[WARNING GRT-0128] Incremental global routing finished with congestion. Check the congestion regions in the DRC Viewer.".to_string()]);
     }
 
     fn router() -> Cugr {

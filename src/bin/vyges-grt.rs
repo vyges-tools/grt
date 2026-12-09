@@ -828,6 +828,8 @@ fn repair_antennas(db: &mut Db, opts: &RouteOptions, step: &Value, diode: Option
             saved.extend(rerouted_guides);
             // The relief also moved clean nets: check them again too.
             vyges_grt::repair_antennas::add_moved_nets(&mut nets_to_repair, moved);
+            // The IncrementalGRoute scope ends: reportIncrementalCongestion.
+            vyges_grt::cugr::report_incremental_congestion(c, log);
             if let Some(path) = step["diode_trace"].as_str() {
                 std::fs::write(path, &text).map_err(at(path))?;
             }
@@ -1700,6 +1702,8 @@ fn run(job: &Value) -> Result<Value, Fail> {
                         }
                         // updateRoutes' returned nets are not read on this path.
                         let (mut saved, _moved) = res.map_err(|e| classify(e.to_string()))?;
+                        // endIncremental: reportIncrementalCongestion (GRT-0128).
+                        vyges_grt::cugr::report_incremental_congestion(c, &mut log);
                         // finishGlobalRouting → saveGuides(every net): a net with a route is
                         // rewritten, the others keep what they have. It also writes the router
                         // (`grt_use_cugr`) and, through updateDbCongestion, the gcell grid.

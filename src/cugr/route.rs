@@ -1177,6 +1177,9 @@ pub fn update_dirty_routes_cugr(
     }
     saved.extend(crate::save_guides(&to_save, &cg.jumper_grid.grid, &cg.save).map_err(|e| format!("{e:?}"))?);
     refresh_net_routes(db, cg);
+    if !rerouted.is_empty() {
+        cugr.incremental_congestion_report_pending = true;
+    }
     Ok((saved, moved_names))
 }
 
