@@ -53,6 +53,9 @@ pub struct GridGraph {
     pub grid_tracks: Vec<Vec<i32>>,
     /// Per layer, the capacity total after obstacles and BEFORE the user's adjustment, rounded.
     pub original_resources_per_layer: Vec<i32>,
+    /// `congestion_scale_`: per layer its pitch over the reference layer's (the min routing layer,
+    /// clamped to the grid); 1 where either pitch is not positive (OpenROAD #12450).
+    pub congestion_scale: Vec<f64>,
 }
 
 impl GridGraph {
@@ -78,6 +81,7 @@ impl GridGraph {
             graph_edges: vec![vec![vec![GraphEdge::default(); y_size]; x_size]; num_layers],
             grid_tracks: vec![Vec::new(); num_layers],
             original_resources_per_layer: Vec::new(),
+            congestion_scale: Self::congestion_scales(design, min_routing_layer),
         };
         g.compute_grid_centers();
         g.init_capacities_from_tracks(design);
@@ -85,6 +89,15 @@ impl GridGraph {
         g.sum_original_resources();
         g.apply_user_adjustments(design);
         Ok(g)
+    }
+
+    /// The constructor's `congestion_scale_` (OpenROAD #12450, in the b6cfa691 pin): the reference
+    /// pitch is the min routing layer's (clamped to the layers); each layer's scale is its pitch
+    /// over it, as a double, or 1 when either pitch is not positive.
+    fn congestion_scales(design: &Design, min_routing_layer: usize) -> Vec<f64> {
+        let n = design.layers.len();
+        let ref_pitch = design.layers[min_routing_layer.min(n.saturating_sub(1))].pitch;
+        design.layers.iter().map(|l| if l.pitch > 0 && ref_pitch > 0 { f64::from(l.pitch) / f64::from(ref_pitch) } else { 1.0 }).collect()
     }
 
     /// Each gcell's centre, `(line[i] + line[i + 1]) / 2` in int.
@@ -481,6 +494,16 @@ pub enum CommitError {
 }
 
 impl GridGraph {
+    /// `scaledResource(layer, resource)` (OpenROAD #12450, in the b6cfa691 pin): free tracks in
+    /// reference-pitch tracks for the congestion logistic. Up to one free track counts as it is on
+    /// every layer; beyond it each track counts by the layer's pitch over the reference pitch.
+    pub fn scaled_resource(&self, layer: usize, resource: f64) -> f64 {
+        if resource <= 1.0 {
+            return resource;
+        }
+        1.0 + (resource - 1.0) * self.congestion_scale[layer]
+    }
+
     /// `logistic(input, slope)`: `1 / (1 + exp(input × slope))`.
     pub fn logistic(input: f64, slope: f64) -> f64 {
         1.0 / (1.0 + (input * slope).exp())
@@ -506,7 +529,7 @@ impl GridGraph {
         let demand_length = demand * net_factor * f64::from(edge_length);
         let edge = &self.graph_edges[layer][lower.x as usize][lower.y as usize];
         let mut cost = demand_length * self.unit_length_wire_cost;
-        cost += GridGraph::congestion_cost(demand_length * self.unit_length_short_costs[layer], edge.capacity, edge.capacity - edge.demand, c.cost_logistic_slope, cost_multiplier);
+        cost += GridGraph::congestion_cost(demand_length * self.unit_length_short_costs[layer], edge.capacity, self.scaled_resource(layer, edge.capacity - edge.demand), c.cost_logistic_slope, cost_multiplier);
         if c.congestion_gate_penalty > 0.0 && demand >= 1.0 && edge.capacity >= 1.0 && edge.capacity - edge.demand < demand * net_factor {
             cost += demand_length * self.unit_length_wire_cost * c.congestion_gate_penalty;
         }
@@ -871,22 +894,25 @@ impl GridGraph {
                         continue;
                     }
                     let mut capacity = 0.0;
+                    // Each layer's free tracks in reference-pitch tracks (`scaledResource`,
+                    // OpenROAD #12450, in the b6cfa691 pin): the NDR case takes the best scaled
+                    // single-layer headroom, the other the SUM of the scaled per-layer ones.
                     let effective = if ndr_active {
                         let mut best = f64::MIN;
                         for &l in &layers {
                             let e = &self.graph_edges[l][x][y];
                             capacity += e.capacity;
-                            best = best.max(e.capacity - e.demand);
+                            best = best.max(self.scaled_resource(l, e.capacity - e.demand - (net_factor - 1.0)));
                         }
-                        best - (net_factor - 1.0)
+                        best
                     } else {
-                        let mut demand = 0.0;
+                        let mut effective = 0.0;
                         for &l in &layers {
                             let e = &self.graph_edges[l][x][y];
                             capacity += e.capacity;
-                            demand += e.demand;
+                            effective += self.scaled_resource(l, e.capacity - e.demand);
                         }
-                        capacity - demand
+                        effective
                     };
                     let length = f64::from(self.edge_length(direction, edge_index));
                     view[direction][x][y] = length
@@ -914,16 +940,16 @@ impl GridGraph {
             let (x, y) = (charge.edge.x as usize, charge.edge.y as usize);
             let edge_index = if direction == H { x } else { y };
             let (layers, short) = &dirs[direction];
-            let (mut capacity, mut demand) = (0.0, 0.0);
+            let (mut capacity, mut effective) = (0.0, 0.0);
             for &l in layers {
                 let e = &self.graph_edges[l][x][y];
                 capacity += e.capacity;
-                demand += e.demand;
+                effective += self.scaled_resource(l, e.capacity - e.demand);
             }
             let length = f64::from(self.edge_length(direction, edge_index));
             view[direction][x][y] = length
                 * (self.unit_length_wire_cost
-                    + GridGraph::congestion_cost(*short, capacity, capacity - demand, c.maze_logistic_slope, cost_multiplier));
+                    + GridGraph::congestion_cost(*short, capacity, effective, c.maze_logistic_slope, cost_multiplier));
         }
         Ok(())
     }
@@ -1025,6 +1051,42 @@ mod tests {
         assert_eq!(GridGraph::congestion_cost(base, 4.0, 1.0, slope, 2.0), base * 2.0 * GridGraph::logistic(1.0, slope * 2.0));
         assert_eq!(GridGraph::congestion_cost(base, 0.5, 1.0, slope, 3.0), base * 3.0);
     }
+    // Upstream rules (GridGraph ctor `congestion_scale_` and `scaledResource`, OpenROAD #12450 in
+    // the b6cfa691 pin): each layer's scale is its pitch over the MIN ROUTING layer's; a free
+    // resource up to one track is taken as it is, beyond it `1 + (r - 1) × scale`. The wire cost's
+    // logistic reads the scaled resource; the wire cost view sums the scaled per-layer resources
+    // (and an NDR net takes the best scaled single layer less its extra tracks).
+    #[test]
+    fn free_tracks_count_by_the_layers_pitch_share() {
+        let mut f = facts();
+        f.layers[2] = layer("m3", 3, true, 400, 100, 7, 0.0);
+        let g = graph(&f);
+        assert_eq!(g.congestion_scale, vec![1.0, 1.0, 2.0], "m3's pitch is twice m2's (the min routing layer)");
+        assert_eq!(g.scaled_resource(2, 0.5), 0.5);
+        assert_eq!(g.scaled_resource(2, 1.0), 1.0);
+        assert_eq!(g.scaled_resource(2, 3.0), 5.0);
+        assert_eq!(g.scaled_resource(1, 3.0), 3.0);
+        // The wire cost on m3 prices the scaled resource in its logistic.
+        let c = Constants::default();
+        let e = g.graph_edges[2][0][0];
+        let at = g.wire_cost_at(2, Point::new(0, 0), 1.0, 1.0, &c, 1.0);
+        let len = f64::from(g.edge_length(0, 0));
+        let want = len * g.unit_length_wire_cost + GridGraph::congestion_cost(len * g.unit_length_short_costs[2], e.capacity, g.scaled_resource(2, e.capacity - e.demand), c.cost_logistic_slope, 1.0);
+        assert_eq!(at, want);
+        assert_ne!(g.scaled_resource(2, e.capacity - e.demand), e.capacity - e.demand, "the case scales");
+        // The view sums the scaled resources of the direction's layers (m1, m3 horizontal).
+        let mut view = Vec::new();
+        g.extract_wire_cost_view(&mut view, &[], &c, 1.0);
+        let (layers, short) = g.direction_layers(0);
+        let (mut cap, mut eff) = (0.0, 0.0);
+        for &l in &layers {
+            let e = g.graph_edges[l][0][0];
+            cap += e.capacity;
+            eff += g.scaled_resource(l, e.capacity - e.demand);
+        }
+        assert_eq!(view[0][0][0], len * (g.unit_length_wire_cost + GridGraph::congestion_cost(short, cap, eff, c.maze_logistic_slope, 1.0)));
+    }
+
     fn layer(name: &str, level: i32, horizontal: bool, pitch: i32, first: i32, num: i32, adjustment: f32) -> TechLayerFacts {
         TechLayerFacts {
             name: name.into(),

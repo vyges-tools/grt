@@ -445,13 +445,18 @@ impl Design {
     /// `setUnitCosts`.
     ///
     /// Upstream rule: everything is normalised by layer 1's pitch (`m2_pitch`); the short cost per
-    /// unit length is the area cost times the layer's width. `m2_pitch * m2_pitch` is an int.
+    /// unit length is the area cost times LAYER 1's width, the same on every layer: a short costs
+    /// one track anywhere, the logistic measures free tracks by their share of the layer
+    /// (`GridGraph::congestion_scale_`). OpenROAD #12450, in the b6cfa691 pin; each layer's own
+    /// width before. `m2_pitch * m2_pitch` is an int.
     fn set_unit_costs(&mut self, c: &Constants) -> Result<(), DesignError> {
-        let m2_pitch = self.layers.get(1).ok_or(DesignError::TooFewLayers)?.pitch;
+        let layer1 = self.layers.get(1).ok_or(DesignError::TooFewLayers)?;
+        let m2_pitch = layer1.pitch;
         self.unit_length_wire_cost = c.weight_wire_length / f64::from(m2_pitch);
         self.unit_via_cost = c.weight_via_number;
         let unit_area_short_cost = c.weight_short_area / f64::from(m2_pitch * m2_pitch);
-        self.unit_length_short_costs = self.layers.iter().map(|l| unit_area_short_cost * f64::from(l.width)).collect();
+        let unit_length_short_cost = unit_area_short_cost * f64::from(layer1.width);
+        self.unit_length_short_costs = vec![unit_length_short_cost; self.layers.len()];
         Ok(())
     }
 
@@ -634,13 +639,18 @@ mod tests {
     }
 
     // Upstream rule (Design.cpp `setUnitCosts`): normalised by LAYER 1's pitch, the short cost
-    // per unit length is weight_short_area / pitch² × the layer's width.
+    // per unit length is weight_short_area / pitch² × LAYER 1's width, on EVERY layer (OpenROAD
+    // #12450, in the b6cfa691 pin: each layer's own width before).
     #[test]
     fn unit_costs_read_layer_one_pitch() {
-        let d = Design::new(&facts(), &Constants::default(), 2, 3, &NetSelection::default()).unwrap();
+        let mut f = facts();
+        f.layers[0] = layer("m1", 1, true, 70, 280, 0);
+        f.layers[2] = layer("m3", 3, true, 400, 280, 0);
+        let d = Design::new(&f, &Constants::default(), 2, 3, &NetSelection::default()).unwrap();
         assert_eq!(d.unit_length_wire_cost, 0.5 / 380.0);
         // weight_short_area defaults to 100 since OpenROAD #12296 (f11b4276 pin), 500 before.
-        assert_eq!(d.unit_length_short_costs[0], 100.0 / f64::from(380 * 380) * 140.0);
+        let flat = 100.0 / f64::from(380 * 380) * 140.0;
+        assert_eq!(d.unit_length_short_costs, vec![flat; 3], "layer 1's width on every layer");
     }
 
     // Upstream rule (Design.cpp `chooseViaForPair`): OR_DEFAULT first, then fewest cuts, then LEF
