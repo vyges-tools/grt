@@ -2298,6 +2298,10 @@ fn run(job: &Value) -> Result<Value, Fail> {
                         let (inst, pin) = (s("inst")?, s("pin")?);
                         let net = db.iterm_get_net(inst, pin);
                         mark(&db, &net, &mut incremental, &held);
+                        // Sta::disconnectPinBefore: the timer's held network turns the pin's node into a subnode.
+                        if let Some((c, _)) = cugr_state.as_mut().filter(|_| !net.is_empty()) {
+                            c.disconnected_pins.push((net.clone(), format!("{inst}/{pin}")));
+                        }
                         db.disconnect(inst, pin).map_err(err)?;
                     }
                     "iterm_connect" => {
@@ -2313,6 +2317,9 @@ fn run(job: &Value) -> Result<Value, Fail> {
                         for term in terms.iter().rev() {
                             let net = db.iterm_get_net(inst, term);
                             mark(&db, &net, &mut incremental, &held);
+                            if let Some((c, _)) = cugr_state.as_mut().filter(|_| !net.is_empty()) {
+                                c.disconnected_pins.push((net.clone(), format!("{inst}/{term}")));
+                            }
                         }
                         db.destroy_inst(inst).map_err(err)?;
                     }

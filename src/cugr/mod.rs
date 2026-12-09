@@ -148,6 +148,9 @@ pub struct Cugr {
     /// The parasitic networks the timer holds after this router's last read (the full route's
     /// global-route estimates), for an incremental route's timer on the edited netlist.
     pub held_parasitics: HeldParasitics,
+    /// Every terminal disconnected from a net since this router was made, in order (net, pin as
+    /// the timer names it): the edits `disconnectPin` replays on the held networks.
+    pub disconnected_pins: Vec<(String, String)>,
     /// `full_slack_update_done_`: this route's full parasitics estimate has run.
     pub full_slack_update_done: bool,
     /// `parasitics_dirty_nets_`: the nets rerouted since the last refresh, as collected.
@@ -1216,7 +1219,7 @@ pub fn init(facts: &DesignFacts, driver_terms: &[String], min_routing_layer: i32
         .map(|n| GrNet::new(n, &driver_terms[n.facts_index], &grid))
         .collect::<Result<Vec<_>, _>>()
         .map_err(InitError::Grid)?;
-    Ok(Cugr { constants, design, grid, nets, cost_multiplier: 1.0, sort_slacks: None, sorts_done: 0, incremental_candidates: None, has_timing: false, pin_loads: std::collections::HashMap::new(), verbose: false, raw_slacks: None, raw_done: 0, slack_source: SlackSource::default(), held_parasitics: HeldParasitics::default(), full_slack_update_done: false, parasitics_dirty_nets: Vec::new(), overflow_baseline: Vec::new(), relief_kept: None })
+    Ok(Cugr { constants, design, grid, nets, cost_multiplier: 1.0, sort_slacks: None, sorts_done: 0, incremental_candidates: None, has_timing: false, pin_loads: std::collections::HashMap::new(), verbose: false, raw_slacks: None, raw_done: 0, slack_source: SlackSource::default(), held_parasitics: HeldParasitics::default(), disconnected_pins: Vec::new(), full_slack_update_done: false, parasitics_dirty_nets: Vec::new(), overflow_baseline: Vec::new(), relief_kept: None })
 }
 
 #[cfg(test)]

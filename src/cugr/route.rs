@@ -939,24 +939,47 @@ fn incremental_slack_source(db: &Db, opts: &RouteOptions, cugr: &Cugr) -> Res<su
         },
     };
     let current: std::collections::HashMap<String, std::collections::HashSet<String>> = netlist.nets.iter().map(|n| (n.name.clone(), n.pins.iter().map(|c| netlist.pin_name(c)).collect())).collect();
-    par.retain(|n, _| current.contains_key(n));
-    for (net, np) in par.iter_mut() {
-        let pins = &current[net];
-        let mut next = np.node_names.len();
-        for name in np.node_names.iter_mut() {
-            // A pin node is named by its pin ("inst/term" or the port); a route point "net:i".
-            let is_point = name.strip_prefix(net.as_str()).is_some_and(|r| r.starts_with(':'));
-            if !is_point && !pins.contains(name) {
-                next += 1;
-                *name = format!("{net}:{next}");
-            }
-        }
-    }
+    disconnect_pin_nodes(&mut par, &cugr.disconnected_pins, &current);
     let read = move |_: &Cugr, _: &super::SlackRefresh| -> Result<super::TimerRead, String> {
         let (m, worst) = crate::timer::net_slacks_and_worst_on(&timing, &scenes, &netlist, &pin_ids, &par)?;
         Ok((m.into_iter().collect(), Some(worst)))
     };
     Ok(super::SlackSource(Some(std::rc::Rc::new(std::cell::RefCell::new(read)))))
+}
+
+/// `ConcreteParasiticNetwork::disconnectPin` on the networks the timer holds, the netlist edited
+/// since they were made: each pin node a disconnect took off its net becomes a plain subnode.
+///
+/// Upstream rules: the node is replaced when the pin is DISCONNECTED (`Sta::disconnectPinBefore`,
+/// also for each terminal of a destroyed instance), in the order of the edits; a later connect
+/// (`connectPinAfter`) makes no node, so a pin taken off a net and put back on it is a load with
+/// no node in that net's network. `disconnected` is the router's ledger of those edits (net,
+/// pin), replayed in order; a pin node whose pin is no longer on its net at all (an edit the
+/// ledger did not see) is turned the same way. A net no longer in the netlist has no network.
+pub fn disconnect_pin_nodes(par: &mut std::collections::HashMap<String, vyges_sta::graph::NetParasitics>, disconnected: &[(String, String)], current: &std::collections::HashMap<String, std::collections::HashSet<String>>) {
+    par.retain(|n, _| current.contains_key(n));
+    // Each net's next subnode name; a route point is "<net>:<i>", i at most the node count.
+    let mut next: std::collections::HashMap<String, usize> = par.iter().map(|(n, np)| (n.clone(), np.node_names.len())).collect();
+    let is_point = |net: &str, name: &str| name.strip_prefix(net).is_some_and(|r| r.starts_with(':'));
+    for (net, pin) in disconnected {
+        let Some(np) = par.get_mut(net) else { continue };
+        if let Some(name) = np.node_names.iter_mut().find(|n| !is_point(net, n) && *n == pin) {
+            let k = next.get_mut(net).expect("a held net");
+            *k += 1;
+            *name = format!("{net}:{k}");
+        }
+    }
+    for (net, np) in par.iter_mut() {
+        let pins = &current[net];
+        let k = next.get_mut(net).expect("a held net");
+        for name in np.node_names.iter_mut() {
+            // A pin node is named by its pin ("inst/term" or the port); a route point "net:i".
+            if !is_point(net, name) && !pins.contains(name) {
+                *k += 1;
+                *name = format!("{net}:{k}");
+            }
+        }
+    }
 }
 
 fn update_pin_access_point(cugr: &Cugr, net: &super::grnet::GrNet, pin: &mut crate::pins::NetPin, pin_grid: &crate::pins::PinGrid, max_routing_layer: i32) {
@@ -1208,5 +1231,37 @@ mod tests {
         assert!(pins_moved(&[a.clone(), a.clone(), b.clone()], &[a.clone(), b.clone(), b.clone()]), "same set, other multiset");
         assert!(pins_moved(std::slice::from_ref(&a), &[pin((1, 1), 3)]), "a layer change is a move");
         assert!(pins_moved(std::slice::from_ref(&a), &[a.clone(), b]), "an added pin (a diode) is a move");
+    }
+
+    // Upstream rule (OpenSTA, the timer's parasitic store): taking a pin off a net replaces its
+    // node in that net's network by a new subnode at the moment of the disconnect; connecting a
+    // pin creates no node. So a load disconnected and connected back to the SAME net is left with
+    // no node there — only the ledger of edits can tell, its pin set is unchanged.
+    #[test]
+    fn a_pin_taken_off_and_put_back_loses_its_node() {
+        use vyges_sta::graph::NetParasitics;
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let held = || {
+            let mut par = std::collections::HashMap::new();
+            par.insert("n".to_string(), NetParasitics { node_names: names(&["d/Y", "n:1", "a/A", "b/A"]), ..Default::default() });
+            par
+        };
+        let current: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            [("n".to_string(), ["d/Y", "a/A", "b/A"].iter().map(|s| s.to_string()).collect()), ("m".to_string(), std::collections::HashSet::new())].into_iter().collect();
+        // a/A disconnected from n and connected back: a subnode.
+        let mut par = held();
+        disconnect_pin_nodes(&mut par, &[("n".into(), "a/A".into())], &current);
+        assert_eq!(par["n"].node_names, names(&["d/Y", "n:1", "n:5", "b/A"]));
+        // With no edit, every pin node stays.
+        let mut par = held();
+        disconnect_pin_nodes(&mut par, &[], &current);
+        assert_eq!(par["n"].node_names, names(&["d/Y", "n:1", "a/A", "b/A"]));
+        // A pin no longer on its net, the edit unrecorded: a subnode too; a disconnect from a net
+        // the timer holds no network for changes nothing.
+        let mut gone = current.clone();
+        gone.get_mut("n").unwrap().remove("b/A");
+        let mut par = held();
+        disconnect_pin_nodes(&mut par, &[("m".into(), "b/A".into())], &gone);
+        assert_eq!(par["n"].node_names, names(&["d/Y", "n:1", "a/A", "n:5"]));
     }
 }
