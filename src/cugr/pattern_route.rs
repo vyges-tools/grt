@@ -116,6 +116,12 @@ pub fn select_access_points(net: &mut GrNet, grid: &GridGraph, log: &mut dyn cra
     net.odb_ap_choices.clear();
     let mut without = Vec::new();
     for pin in 0..net.num_pins() {
+        // A port on a same-net pin's metal takes that pin's access point (#12254): no own
+        // access point, and not a pin without one.
+        if net.covering_pins.contains_key(&pin) {
+            net.odb_ap_choices.push(Vec::new());
+            continue;
+        }
         let mut on_grid: Vec<(Point, Interval)> = Vec::new();
         for &(x, y, level) in net.odb_aps.get(pin).map(Vec::as_slice).unwrap_or(&[]) {
             let cells = grid.range_search_cells(&super::geo::BoxT::new(x, y, x, y)).map_err(|e| PatternError::Grid(format!("{e:?}")))?;
@@ -127,6 +133,9 @@ pub fn select_access_points(net: &mut GrNet, grid: &GridGraph, log: &mut dyn cra
             without.push(pin);
             continue;
         }
+        if let Some(edge) = net.pin_edges.get(pin).copied().flatten() {
+            keep_access_points_closest_to_edge(edge, &mut on_grid);
+        }
         let best = select_access_point(&on_grid);
         let layers = map.entry((best.0.x, best.0.y)).or_default();
         *layers = layers.union_with(&best.1);
@@ -135,7 +144,18 @@ pub fn select_access_points(net: &mut GrNet, grid: &GridGraph, log: &mut dyn cra
     for pin in without {
         select_shape_access_point(net, pin, grid, &mut map, log)?;
     }
+    net.share_covering_pin_access_points();
     Ok(map)
+}
+
+/// `keepAccessPointsClosestToEdge` (CUGR, OpenROAD #12254, in the b6cfa691 pin): a pad or block
+/// terminal's access points on the grid keep only those whose CELL lies furthest toward the edge
+/// its instance faces ([`crate::pin_geometry::coordinate_toward_edge`]), in their order. `aps` is
+/// not empty.
+fn keep_access_points_closest_to_edge(edge: crate::pins::PinEdge, aps: &mut Vec<(Point, Interval)>) {
+    let toward = |ap: &(Point, Interval)| crate::pin_geometry::coordinate_toward_edge(edge, (ap.0.x, ap.0.y));
+    let closest = aps.iter().map(toward).max().expect("not empty");
+    aps.retain(|ap| toward(ap) == closest);
 }
 
 // ---------------------------------------------------------------- Steiner tree ----
@@ -923,6 +943,8 @@ pub(crate) mod tests {
             is_clock_sig: false,
             odb_aps: Vec::new(),
             odb_ap_choices: Vec::new(),
+            pin_edges: Vec::new(),
+            covering_pins: Default::default(),
             stale: false,
         };
         for p in &n.pin_access_points.clone() {
@@ -954,6 +976,27 @@ pub(crate) mod tests {
         select_access_points(&mut n, &c.grid, &mut log).unwrap();
         assert_eq!(n.preferred_aps[&0].0, Point::new(1, 2));
         assert_eq!(n.preferred_aps[&1].0, Point::new(2, 0));
+    }
+
+    // Upstream rules (GridGraph `findODBAccessPoints` / `selectAccessPoints`, OpenROAD #12254 in
+    // the b6cfa691 pin): a pad or block terminal keeps only its access points whose CELL lies
+    // furthest toward the edge its instance faces, before the vote; a port covered by a same-net
+    // terminal's metal chooses nothing of its own (not even a shape point) and, after every pin
+    // has chosen, takes that terminal's choice.
+    #[test]
+    fn a_pad_keeps_its_edge_points_and_a_covered_port_shares_its_terminals() {
+        let c = router();
+        let mut n = net(&c.grid, &[&[(0, 1, 1)], &[(0, 0, 2), (0, 3, 2)], &[(0, 4, 4)]]);
+        // Pin 1, a block terminal facing EAST: two votes for cell (0, 2), one for (3, 2).
+        n.odb_aps = vec![vec![(1500, 1500, 1)], vec![(500, 2500, 1), (500, 2500, 1), (3500, 2500, 1)], vec![(4500, 4500, 1)]];
+        n.pin_edges = vec![None, Some(crate::pins::PinEdge::East), None];
+        n.covering_pins = BTreeMap::from([(0, 2)]);
+        let map = select_access_points(&mut n, &c.grid, &mut Vec::new()).unwrap();
+        assert_eq!(n.preferred_aps[&1].0, Point::new(3, 2), "the east-most cell, though outvoted");
+        assert_eq!(n.preferred_aps[&0], n.preferred_aps[&2], "the covered port shares pin 2's point");
+        assert_eq!(n.preferred_aps[&0].0, Point::new(4, 4));
+        assert!(!map.contains_key(&(1, 1)), "the covered port's own point is not in the map");
+        assert_eq!(map.len(), 2);
     }
 
     // Upstream rule (GridGraph `selectShapeAccessPoint`): an edge counts toward accessibility only

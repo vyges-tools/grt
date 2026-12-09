@@ -40,6 +40,7 @@ pub mod pricing;
 pub mod tracks;
 pub mod adjust;
 pub mod pins;
+pub mod pin_geometry;
 pub mod netlist;
 pub mod driver;
 pub mod findrouting;

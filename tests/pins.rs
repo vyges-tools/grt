@@ -262,6 +262,7 @@ fn port(name: &str, layer: i32, pos: (i32, i32)) -> NetPin {
         connected_to_pad_or_macro: false,
         is_core: false,
         on_grid: (0, 0),
+        covering_iterm: None,
     }
 }
 
@@ -301,20 +302,45 @@ fn a_bterm_outside_the_die_is_clipped_only_when_verbose() {
     assert_eq!(loud.boxes[&2], vec![Rect::new(900, 500, 1000, 600)]);
 }
 
-/// ⛔ Edge voting: ties go north, south, east, west; the connection layer is the HIGHEST layer
-/// running across the edge (vertical for north/south), else the top layer.
+/// ⛔ Edge voting: ties go north, south, east, west. The candidate layers are those with a box at
+/// the voted edge (every layer when none has one); the connection layer is the HIGHEST candidate
+/// running across the edge (vertical for north/south), else the highest candidate (OpenROAD
+/// #12254, in the b6cfa691 pin: every layer was a candidate before).
 #[test]
 fn edge_votes_break_ties_north_first_and_pick_the_highest_crossing_layer() {
     let bounds = Rect::new(0, 0, 100, 100);
     let dirs = BTreeMap::from([(1, Some(Direction::Horizontal)), (2, Some(Direction::Vertical)), (3, Some(Direction::Horizontal))]);
-    // One box touching north, one touching south: a tie → north; vertical layer 2 is the best.
+    // One box touching north, one touching south: a tie → north. Only layer 1 has a box there,
+    // and it runs the wrong way → the top candidate, 1 (the vertical layer 2 has no box there).
     let boxes = BTreeMap::from([(1, vec![Rect::new(40, 90, 50, 100)]), (3, vec![Rect::new(40, 0, 50, 10)])]);
-    assert_eq!(determine_edge(bounds, &boxes, &[1, 2, 3], &dirs), (PinEdge::North, 2));
-    // East side: horizontal wanted → the highest horizontal layer, 3.
+    assert_eq!(determine_edge(bounds, &boxes, &[1, 2, 3], &dirs), (PinEdge::North, 1));
+    // East side, only layer 1 at the edge: horizontal wanted → 1, not the higher layer 3.
     let boxes = BTreeMap::from([(1, vec![Rect::new(90, 40, 100, 50)])]);
-    assert_eq!(determine_edge(bounds, &boxes, &[1, 2, 3], &dirs), (PinEdge::East, 3));
-    // No layer runs the wanted way → the top layer.
+    assert_eq!(determine_edge(bounds, &boxes, &[1, 2, 3], &dirs), (PinEdge::East, 1));
+    // No layer has a box at the edge → every layer is a candidate; none runs the way → the top.
     assert_eq!(determine_edge(bounds, &boxes, &[2], &dirs), (PinEdge::East, 2));
+}
+
+/// ⛔ OpenROAD #12254 (b6cfa691 pin): a layer is a candidate when ANY of its boxes is closest to
+/// the voted edge, a tie included (`isClosestEdge`); the highest crossing candidate wins.
+#[test]
+fn only_layers_with_a_box_at_the_edge_are_candidates() {
+    let bounds = Rect::new(0, 0, 100, 100);
+    let dirs = BTreeMap::from([(1, Some(Direction::Vertical)), (2, Some(Direction::Vertical)), (3, Some(Direction::Vertical)), (4, Some(Direction::Horizontal))]);
+    // Two south votes (layers 1, 2), one north (layer 3, the highest vertical); layer 4 sits in a
+    // corner tied between south and west, so it is at the south edge too.
+    let boxes = BTreeMap::from([
+        (1, vec![Rect::new(40, 0, 50, 10)]),
+        (2, vec![Rect::new(60, 0, 70, 10)]),
+        (3, vec![Rect::new(40, 90, 50, 100)]),
+        (4, vec![Rect::new(0, 0, 5, 5)]),
+    ]);
+    assert_eq!(determine_edge(bounds, &boxes, &[1, 2, 3, 4], &dirs), (PinEdge::South, 2));
+    // With no crossing candidate the fallback is the highest CANDIDATE (4), not a layer away
+    // from the edge.
+    let dirs_h = BTreeMap::from([(1, Some(Direction::Horizontal)), (2, Some(Direction::Horizontal)), (3, Some(Direction::Vertical)), (4, Some(Direction::Horizontal))]);
+    let boxes = BTreeMap::from([(1, vec![Rect::new(40, 0, 50, 10)]), (3, vec![Rect::new(40, 90, 50, 100)]), (4, vec![Rect::new(0, 0, 5, 5)]), (5, vec![Rect::new(30, 40, 35, 45)])]);
+    assert_eq!(determine_edge(bounds, &boxes, &[1, 3, 4, 5], &dirs_h), (PinEdge::South, 4));
 }
 
 use vyges_grt::find_on_grid_positions;
@@ -350,15 +376,15 @@ fn boxes_above_the_max_layer_stay_but_are_not_layers() {
     assert_eq!(p.connection_layer, 1, "no vertical layer among the pin's layers → its top layer");
 }
 
-/// ⛔ Ties, per box and in the count: north, then south, then east, then west. The highest layer
-/// running across the edge wins. The corpus never ties, and its macro pins offer one layer.
+/// ⛔ Ties, per box and in the count: north, then south, then east, then west. The highest
+/// candidate layer running across the edge wins. The corpus never ties, and its macro pins offer one layer.
 #[test]
 fn edge_ties_follow_north_south_east_west() {
     let bounds = Rect::new(0, 0, 100, 100);
     let dirs = BTreeMap::from([(2, Some(Direction::Vertical)), (4, Some(Direction::Vertical)), (3, Some(Direction::Horizontal))]);
     // A box equidistant from all four sides votes NORTH.
     let mid = BTreeMap::from([(2, vec![Rect::new(40, 40, 60, 60)])]);
-    assert_eq!(determine_edge(bounds, &mid, &[2, 4], &dirs), (PinEdge::North, 4), "north; the higher vertical layer");
+    assert_eq!(determine_edge(bounds, &mid, &[2, 4], &dirs), (PinEdge::North, 2), "north; layer 4 has no box at the edge (#12254)");
     // One south vote, one east vote: the count ties → SOUTH (before east).
     let se = BTreeMap::from([(3, vec![Rect::new(40, 0, 50, 5), Rect::new(95, 40, 100, 50)])]);
     assert_eq!(determine_edge(bounds, &se, &[3], &dirs).0, PinEdge::South);
@@ -388,6 +414,7 @@ fn core_pin(conn: i32, boxes: Vec<Rect>) -> NetPin {
         connected_to_pad_or_macro: false,
         is_core: true,
         on_grid: (0, 0),
+        covering_iterm: None,
     }
 }
 
@@ -455,3 +482,44 @@ fn a_ports_access_points_put_the_last_pin_first() {
     assert_eq!(got, vec![(2, 9, 9), (1, 0, 0), (1, 5, 5)]);
 }
 
+
+/// ⛔ OpenROAD #12254 (b6cfa691 pin), FastRoute `keepAccessPointsClosestToEdge`: a pad or macro
+/// pin keeps only the access points whose GRID position lies furthest toward its edge, on every
+/// layer (a layer left with none drops out); a core pin keeps them all.
+#[test]
+fn a_pad_or_macro_pin_keeps_the_access_points_at_its_edge() {
+    let g = test_grid();
+    let aps = [(1, 150, 250), (1, 150, 950), (3, 750, 950), (3, 750, 450)];
+    let mut pin = core_pin(3, vec![Rect::new(0, 0, 10, 10)]);
+    pin.connected_to_pad_or_macro = true;
+    pin.edge = PinEdge::North;
+    let (pos, has, last) = find_on_grid_positions(&g, &pin, &aps, &mut |_, _| true);
+    assert!(has);
+    assert_eq!(pos, vec![(150, 950, 1), (750, 950, 3)]);
+    assert_eq!(last, (750, 950));
+    // West: the smallest x; layer 3 keeps none and drops out.
+    pin.edge = PinEdge::West;
+    assert_eq!(find_on_grid_positions(&g, &pin, &aps, &mut |_, _| true).0, vec![(150, 250, 1), (150, 950, 1)]);
+    // A core pin keeps every point.
+    pin.connected_to_pad_or_macro = false;
+    assert_eq!(find_on_grid_positions(&g, &pin, &aps, &mut |_, _| true).0.len(), 4);
+}
+
+/// ⛔ OpenROAD #12254 (b6cfa691 pin), `Net::shareCoveringPinPositions`: after every pin has its
+/// position, a port covered by a same-net instance terminal's metal takes that terminal's grid
+/// position AND connection layer; an uncovered port keeps its own.
+#[test]
+fn a_covered_port_takes_its_terminals_position_and_layer() {
+    let mut covered = port("io", 4, (0, 0));
+    covered.on_grid = (50, 50);
+    covered.covering_iterm = Some("pad/PAD".into());
+    let mut free = port("other", 4, (0, 0));
+    free.on_grid = (950, 950);
+    let mut term = core_pin(2, vec![Rect::new(0, 0, 10, 10)]);
+    term.name = "pad/PAD".into();
+    term.on_grid = (450, 150);
+    let mut pins = vec![covered, free, term];
+    vyges_grt::pins::share_covering_pin_positions(&mut pins);
+    assert_eq!((pins[0].on_grid, pins[0].connection_layer), ((450, 150), 2));
+    assert_eq!((pins[1].on_grid, pins[1].connection_layer), ((950, 950), 4));
+}

@@ -70,6 +70,12 @@ pub struct PinFacts {
     /// routing level)` in absolute DBU: a block terminal's pins' in order, an instance terminal's
     /// preferred ones offset by its location. Empty without them.
     pub access_points: Vec<(i32, i32, i32)>,
+    /// An instance terminal of a pad or block master: the edge of its instance it faces
+    /// (`findITermEdge`, OpenROAD #12254, in the b6cfa691 pin). `None` otherwise.
+    pub pad_or_block_edge: Option<crate::pins::PinEdge>,
+    /// A block terminal: the same-net instance terminal (`inst/term`) whose metal covers it
+    /// (`findCoveringITerm`, OpenROAD #12254). `None` otherwise.
+    pub covering_iterm: Option<String>,
 }
 
 /// `findODBAccessPoints` for a port: every block pin's access points APPENDED in pin order
@@ -139,6 +145,10 @@ pub struct CugrPin {
     pub shapes: Vec<BoxOnLayer>,
     /// [`PinFacts::access_points`].
     pub access_points: Vec<(i32, i32, i32)>,
+    /// [`PinFacts::pad_or_block_edge`].
+    pub pad_or_block_edge: Option<crate::pins::PinEdge>,
+    /// [`PinFacts::covering_iterm`].
+    pub covering_iterm: Option<String>,
 }
 
 /// `LayerRange`, 0-based.
@@ -294,7 +304,7 @@ impl Design {
                 } else {
                     Vec::new()
                 };
-                CugrPin { index, name: p.name.clone(), is_port: p.is_port, shapes, access_points: p.access_points.clone() }
+                CugrPin { index, name: p.name.clone(), is_port: p.is_port, shapes, access_points: p.access_points.clone(), pad_or_block_edge: p.pad_or_block_edge, covering_iterm: p.covering_iterm.clone() }
             })
             .collect()
     }
@@ -695,7 +705,7 @@ mod tests {
     }
 
     fn pin(name: &str, is_port: bool, has_location: bool, shapes: &[(Option<ShapeLayer>, Rect)]) -> PinFacts {
-        PinFacts { name: name.into(), is_port, has_location, shapes: shapes.iter().map(|&(layer, rect)| Shape { layer, rect }).collect(), access_points: Vec::new() }
+        PinFacts { name: name.into(), is_port, has_location, shapes: shapes.iter().map(|&(layer, rect)| Shape { layer, rect }).collect(), access_points: Vec::new(), pad_or_block_edge: None, covering_iterm: None }
     }
 
     fn net(name: &str, pins: Vec<PinFacts>) -> NetFacts {

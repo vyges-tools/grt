@@ -1445,6 +1445,8 @@ mod tests {
             is_clock_sig: false,
             odb_aps: Vec::new(),
             odb_ap_choices: Vec::new(),
+            pin_edges: Vec::new(),
+            covering_pins: Default::default(),
             stale: false,
         }
     }

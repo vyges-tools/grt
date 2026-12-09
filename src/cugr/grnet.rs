@@ -54,6 +54,12 @@ pub struct GrNet {
     /// `stale_` (`markNetStale`): the net's pins here are out of date, so the incremental relief
     /// never moves it. Only a rebuild (`updateNet`, a new GRNet) clears it.
     pub stale: bool,
+    /// Per pin: an instance terminal of a pad or block master, the edge it faces; its access
+    /// points keep only those nearest that edge (`keepAccessPointsClosestToEdge`, #12254).
+    pub pin_edges: Vec<Option<crate::pins::PinEdge>>,
+    /// `covering_pins_`: each port on a same-net instance terminal's metal, to that terminal's
+    /// pin index (OpenROAD #12254, in the b6cfa691 pin). A `std::map`: port order.
+    pub covering_pins: BTreeMap<usize, usize>,
 }
 
 /// `GRNet::SavedRoute`: what a maze rollback restores — the tree, its adopted flag and the
@@ -107,6 +113,15 @@ impl GrNet {
                 driver_pin_index = pin.index as i32;
             }
         }
+        // Upstream rule (GRNet ctor, #12254): each port (in index order) covered by an instance
+        // terminal's metal maps to the FIRST pin (index order) that is that terminal.
+        let mut covering_pins = BTreeMap::new();
+        for port in net.pins.iter().filter(|p| p.is_port) {
+            let Some(covering) = &port.covering_iterm else { continue };
+            if let Some(pin) = net.pins.iter().find(|p| !p.is_port && &p.name == covering) {
+                covering_pins.insert(port.index, pin.index);
+            }
+        }
         let mut bounding_box = BoxT::default();
         for points in &pin_access_points {
             for g in points {
@@ -135,6 +150,8 @@ impl GrNet {
             odb_aps: net.pins.iter().map(|p| p.access_points.clone()).collect(),
             odb_ap_choices: Vec::new(),
             stale: false,
+            pin_edges: net.pins.iter().map(|p| p.pad_or_block_edge).collect(),
+            covering_pins,
         })
     }
 
@@ -169,6 +186,16 @@ impl GrNet {
     /// `getDriverAccessPoint`: the driver pin's chosen cell, if it has one.
     pub fn driver_access_point(&self) -> Option<Point> {
         usize::try_from(self.driver_pin_index).ok().and_then(|d| self.preferred_aps.get(&d)).map(|&(p, _)| p)
+    }
+
+    /// `shareCoveringPinAccessPoints`: each covered port takes its covering pin's chosen access
+    /// point, when that pin has one (OpenROAD #12254, in the b6cfa691 pin).
+    pub fn share_covering_pin_access_points(&mut self) {
+        for (&port, &pin) in &self.covering_pins {
+            if let Some(&ap) = self.preferred_aps.get(&pin) {
+                self.preferred_aps.insert(port, ap);
+            }
+        }
     }
 
     pub fn num_pins(&self) -> usize {

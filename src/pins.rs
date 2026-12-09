@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use crate::capacity::Direction;
+use crate::pin_geometry::{coordinate_toward_edge, find_pin_edge, is_closest_edge};
 use crate::Rect;
 
 // ─── findNets ────────────────────────────────────────────────────────────────────────────────
@@ -87,6 +88,10 @@ pub struct NetPin {
     pub connected_to_pad_or_macro: bool,
     pub is_core: bool,
     pub on_grid: (i32, i32),
+    /// A port only: the same-net instance terminal (`inst/term`) whose metal covers it
+    /// (`Pin::getCoveringITerm`, OpenROAD #12254, in the b6cfa691 pin); it takes that terminal's
+    /// grid position and layer ([`share_covering_pin_positions`]).
+    pub covering_iterm: Option<String>,
 }
 
 /// What stops pin construction.
@@ -173,6 +178,7 @@ pub fn make_iterm_pin(
         connected_to_pad_or_macro: connected,
         is_core,
         on_grid: (0, 0),
+        covering_iterm: None,
     })
 }
 
@@ -227,6 +233,7 @@ pub fn make_bterm_pin(
         connected_to_pad_or_macro: false,
         is_core: false,
         on_grid: (0, 0),
+        covering_iterm: None,
     }))
 }
 
@@ -244,9 +251,12 @@ fn intersection(a: Rect, b: Rect) -> Rect {
     Rect::new(a.x_min.max(b.x_min), a.y_min.max(b.y_min), a.x_max.min(b.x_max), a.y_max.min(b.y_max))
 }
 
-/// `Pin::determineEdge`: each box votes for the bounds edge it is nearest (ties: north, south,
-/// east, west), the most votes wins (same tie order); the connection layer is the HIGHEST of the
-/// pin's layers running across that edge (vertical for north/south), else its top layer.
+/// `Pin::determineEdge`: the edge is [`find_pin_edge`] over every box (each votes for the bounds
+/// edge it is nearest; most votes wins, ties north, south, east, west). The CANDIDATE layers are
+/// the layers with a box closest to that edge (a tie counts, [`is_closest_edge`]), or every layer
+/// when none has one; the connection layer is the HIGHEST candidate running across the edge
+/// (vertical for north/south), else the highest candidate (OpenROAD #12254, in the b6cfa691 pin:
+/// before it every layer was a candidate and the fallback was the pin's top layer).
 ///
 /// ⚠️ Every box votes — including boxes on levels above the max routing layer.
 pub fn determine_edge(
@@ -255,38 +265,13 @@ pub fn determine_edge(
     layers: &[i32],
     directions: &BTreeMap<i32, Option<Direction>>,
 ) -> (PinEdge, i32) {
-    let (mut n, mut s, mut e, mut w) = (0, 0, 0, 0);
-    for rects in boxes.values() {
-        for b in rects {
-            let n_dist = bounds.y_max - b.y_max;
-            let s_dist = b.y_min - bounds.y_min;
-            let e_dist = bounds.x_max - b.x_max;
-            let w_dist = b.x_min - bounds.x_min;
-            let min = n_dist.min(s_dist).min(w_dist).min(e_dist);
-            if n_dist == min {
-                n += 1;
-            } else if s_dist == min {
-                s += 1;
-            } else if e_dist == min {
-                e += 1;
-            } else {
-                w += 1;
-            }
-        }
-    }
-    let most = n.max(s).max(e).max(w);
-    let edge = if most == n {
-        PinEdge::North
-    } else if most == s {
-        PinEdge::South
-    } else if most == e {
-        PinEdge::East
-    } else {
-        PinEdge::West
-    };
+    let all: Vec<Rect> = boxes.values().flatten().copied().collect();
+    let edge = find_pin_edge(bounds, &all);
+    let edge_layers: Vec<i32> = layers.iter().copied().filter(|l| boxes.get(l).is_some_and(|bs| bs.iter().any(|&b| is_closest_edge(bounds, b, edge)))).collect();
+    let candidates = if edge_layers.is_empty() { layers } else { &edge_layers[..] };
     let want = if matches!(edge, PinEdge::North | PinEdge::South) { Direction::Vertical } else { Direction::Horizontal };
-    let best = layers.iter().copied().filter(|l| directions.get(l).copied().flatten() == Some(want)).max();
-    (edge, best.unwrap_or_else(|| *layers.iter().max().expect("non-empty")))
+    let best = candidates.iter().copied().filter(|l| directions.get(l).copied().flatten() == Some(want)).max();
+    (edge, best.unwrap_or_else(|| *candidates.iter().max().expect("non-empty")))
 }
 
 // ─── findPins ───────────────────────────────────────────────────────────────────────────────
@@ -374,6 +359,10 @@ pub fn find_on_grid_positions(
         for &(l, x, y) in access_points {
             by_layer.entry(l).or_default().push(grid.position_on_grid((x, y)));
         }
+        // Pad and macro pins are reached from outside the cell, at their edge.
+        if pin.connected_to_pad_or_macro {
+            keep_access_points_closest_to_edge(pin.edge, &mut by_layer);
+        }
         for (l, ps) in by_layer {
             for p in ps {
                 pos_on_grid = p;
@@ -397,6 +386,17 @@ pub fn find_on_grid_positions(
         out.push((pos_on_grid.0, pos_on_grid.1, conn));
     }
     (out, false, pos_on_grid)
+}
+
+/// `keepAccessPointsClosestToEdge` (FastRoute, OpenROAD #12254, in the b6cfa691 pin): of the
+/// access points' GRID positions, only those furthest toward the pin's edge
+/// ([`coordinate_toward_edge`]) stay, on every layer; a layer left with none is dropped.
+fn keep_access_points_closest_to_edge(edge: PinEdge, by_layer: &mut BTreeMap<i32, Vec<(i32, i32)>>) {
+    let closest = by_layer.values().flatten().map(|&p| coordinate_toward_edge(edge, p)).max().unwrap_or(i32::MIN);
+    for ps in by_layer.values_mut() {
+        ps.retain(|&p| coordinate_toward_edge(edge, p) == closest);
+    }
+    by_layer.retain(|_, ps| !ps.is_empty());
 }
 
 /// `pinOverlapsWithSingleTrack`: for a pin at most 3 pitches wide across the layer's direction,
@@ -459,6 +459,20 @@ pub fn compute_pin_position_on_grid(grid: &PinGrid, pin: &mut NetPin, positions:
 pub fn find_pin(grid: &PinGrid, pin: &mut NetPin, access_points: &[AccessPoint], reachable: &mut dyn FnMut(&NetPin, (i32, i32)) -> bool) {
     let (positions, has_ap, pos_on_grid) = find_on_grid_positions(grid, pin, access_points, reachable);
     compute_pin_position_on_grid(grid, pin, &positions, pos_on_grid, has_ap);
+}
+
+/// `Net::shareCoveringPinPositions` (OpenROAD #12254, in the b6cfa691 pin): each port covered by a
+/// same-net instance terminal's metal takes the grid position and connection layer of the FIRST
+/// pin of the net that is that terminal. Runs after `findPins` sets every pin's position.
+pub fn share_covering_pin_positions(pins: &mut [NetPin]) {
+    for k in 0..pins.len() {
+        let Some(covering) = pins[k].covering_iterm.clone() else { continue };
+        if let Some(src) = pins.iter().find(|p| !p.is_port && p.name == covering) {
+            let (on_grid, layer) = (src.on_grid, src.connection_layer);
+            pins[k].on_grid = on_grid;
+            pins[k].connection_layer = layer;
+        }
+    }
 }
 
 /// `isPinReachable`: an east/north pin always is; otherwise the edge INTO its cell on the

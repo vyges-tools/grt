@@ -131,7 +131,9 @@ fn read_nets(db: &Db, clock_nets: &BTreeSet<String>, masters: &mut BTreeMap<Stri
             // findODBAccessPoints: every block pin's access points, APPENDED in pin order.
             let per_pin = (0..db.num_bterm_get_b_pins(&bterm)).map(|p| db.bpin_access_points(&bterm, p)).collect::<Result<Vec<_>, _>>()?;
             let access_points = super::design::port_access_points(per_pin);
-            pins.push(PinFacts { name: bterm, is_port: true, has_location, shapes, access_points });
+            let iterm_pairs: Vec<(String, String)> = db.net_iterms(&name).into_iter().filter_map(|it| it.rsplit_once('/').map(|(i, t)| (i.to_string(), t.to_string()))).collect();
+            let covering_iterm = crate::read::covering_iterm(db, &bterm, &iterm_pairs)?;
+            pins.push(PinFacts { name: bterm, is_port: true, has_location, shapes, access_points, pad_or_block_edge: None, covering_iterm });
         }
         for iterm in db.net_iterms(&name) {
             let (inst, term) = iterm.rsplit_once('/').ok_or("an instance terminal without a slash")?;
@@ -152,7 +154,9 @@ fn read_nets(db: &Db, clock_nets: &BTreeSet<String>, masters: &mut BTreeMap<Stri
                 stored = db.iterm_access_points(inst, term)?;
             }
             let access_points: Vec<(i32, i32, i32)> = stored.into_iter().map(|(x, y, l)| (x + ix, y + iy, l)).collect();
-            pins.push(PinFacts { name: iterm.clone(), is_port: false, has_location: true, shapes, access_points });
+            // keepAccessPointsClosestToEdge reads a pad or block master's terminal edge (#12254).
+            let pad_or_block_edge = if db.master_is_pad(&master) || db.master_is_block(&master) { Some(crate::read::iterm_edge(db, inst, term)?) } else { None };
+            pins.push(PinFacts { name: iterm.clone(), is_port: false, has_location: true, shapes, access_points, pad_or_block_edge, covering_iterm: None });
         }
         let swire_boxes = db.net_swire_expanded_boxes(&name)?.into_iter().map(|(n, via, x0, y0, x1, y1)| (Shape { layer: shape_layer(db, n), rect: (x0, y0, x1, y1) }, via)).collect();
         drivers.push(db.net_first_driver_term(&name)?);

@@ -769,7 +769,8 @@ pub(crate) fn discover_net_pins<'a>(
             // `check_pin_placement_` is true in every session this engine can build: only the Rudy
             // congestion path (`initFastRoute(.., false)`) clears it, and there is no Rudy step. So a
             // port with no routing-layer geometry is GRT-42, not skipped.
-            if let Some(pin) = make_bterm_pin(bterm, placed, &boxes, die, &directions, true, opts.verbose, log).map_err(|e| e.text(&layer_name))? {
+            if let Some(mut pin) = make_bterm_pin(bterm, placed, &boxes, die, &directions, true, opts.verbose, log).map_err(|e| e.text(&layer_name))? {
+                pin.covering_iterm = crate::read::covering_iterm(db, bterm, &n.iterms)?;
                 let per_pin = (0..db.num_bterm_get_b_pins(bterm)).map(|b| Ok(db.bpin_access_points(bterm, b)?.into_iter().map(|(x, y, l)| (l, x, y)).collect())).collect::<Res<Vec<Vec<AccessPoint>>>>()?;
                 aps.push(crate::pins::port_access_points(per_pin));
                 pins.push((pin, db.bterm_get_io_type(bterm) == "INPUT"));
@@ -778,6 +779,12 @@ pub(crate) fn discover_net_pins<'a>(
         for ((pin, _), aps) in pins.iter_mut().zip(&aps) {
             // With no capacities (CUGR) `find_pin` never asks: `use_cugr` skips the reachability test.
             find_pin(&pin_grid, pin, aps, &mut |p, pos| edge_capacity.is_some_and(|cap| is_pin_reachable(&pin_grid, p, pos, cap)));
+        }
+        // findPins' last step: covered ports take their covering terminal's position (#12254).
+        let mut shared: Vec<NetPin> = pins.iter().map(|(p, _)| p.clone()).collect();
+        crate::pins::share_covering_pin_positions(&mut shared);
+        for ((p, _), q) in pins.iter_mut().zip(shared) {
+            *p = q;
         }
         nets.push((n, pins));
     }

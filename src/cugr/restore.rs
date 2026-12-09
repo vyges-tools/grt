@@ -132,6 +132,10 @@ impl Cugr {
         net.routing_tree = None;
         net.adopted = false;
         for pin in 0..net.num_pins() {
+            // A port on a same-net pin's metal takes that pin's access point below (#12254).
+            if net.covering_pins.contains_key(&pin) {
+                continue;
+            }
             let hit = net.pin_access_points[pin].iter().find(|c| occupied.contains(&hash_cell(&self.grid, c.layer, c.p))).copied();
             match hit {
                 Some(c) => {
@@ -140,6 +144,7 @@ impl Cugr {
                 None => return Ok(Restore::Fail(format!("pin {pin}"))),
             }
         }
+        net.share_covering_pin_access_points();
         net.routing_tree = Some(tree.clone());
         net.adopted = true;
         self.commit_net(k, false, commits)?;

@@ -1013,6 +1013,7 @@ mod tests {
             connected_to_pad_or_macro: false,
             is_core: true,
             on_grid,
+            covering_iterm: None,
         }
     }
 

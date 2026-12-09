@@ -287,3 +287,53 @@ pub fn read_bterm(db: &Db, bterm: &str) -> Res<(bool, Vec<(i32, bool, Rect)>)> {
     }
     Ok((placed, boxes))
 }
+
+/// An instance terminal's master pin boxes transformed by its instance, as `(layer number, rect)`
+/// (`getMTerm()->getMPins()` / `getGeometry()` order).
+fn iterm_shapes(db: &Db, inst: &str, term: &str) -> Res<Vec<(i64, Rect)>> {
+    let master = db.inst_get_master(inst);
+    let (orient, origin) = (db.inst_get_orient(inst), (db.inst_get_origin_x(inst), db.inst_get_origin_y(inst)));
+    let mut out = Vec::new();
+    for p in 0..db.num_mpins(&master, term) {
+        for (n, x0, y0, x1, y1) in db.mpin_boxes(&master, term, p)? {
+            out.push((n, transform_rect(&orient, origin, Rect { x_min: x0, y_min: y0, x_max: x1, y_max: y1 })));
+        }
+    }
+    Ok(out)
+}
+
+fn is_routing_layer(db: &Db, n: i64) -> bool {
+    n >= 0 && db.layer_get_type(&db.layer_name_by_number(n)).map(|t| t == "ROUTING").unwrap_or(false)
+}
+
+/// `findCoveringITerm` over the database (OpenROAD #12254, in the b6cfa691 pin): the port's
+/// routing boxes on its PLACED pins, against each of the net's instance terminals (`getITerms()`
+/// order, given) on a placed instance; the rule is [`crate::pin_geometry::covering_iterm`].
+/// Returns the terminal as `inst/term`.
+pub fn covering_iterm(db: &Db, bterm: &str, net_iterms: &[(String, String)]) -> Res<Option<String>> {
+    let mut port = Vec::new();
+    for p in 0..db.num_bterm_get_b_pins(bterm) {
+        if !is_placed(&db.bpin_get_placement_status(bterm, p)) {
+            continue;
+        }
+        for (n, x0, y0, x1, y1) in db.bpin_layer_boxes(bterm, p)? {
+            if is_routing_layer(db, n) {
+                port.push((n, Rect { x_min: x0, y_min: y0, x_max: x1, y_max: y1 }));
+            }
+        }
+    }
+    if port.is_empty() {
+        return Ok(None);
+    }
+    let candidates = net_iterms.iter().map(|(i, t)| Ok((db.inst_is_placed(i), if db.inst_is_placed(i) { iterm_shapes(db, i, t)? } else { Vec::new() }))).collect::<Res<Vec<_>>>()?;
+    Ok(crate::pin_geometry::covering_iterm(&port, &candidates).map(|k| format!("{}/{}", net_iterms[k].0, net_iterms[k].1)))
+}
+
+/// `findITermEdge` (OpenROAD #12254, in the b6cfa691 pin): the edge of the instance's box its
+/// terminal's ROUTING-layer master boxes (transformed) vote for ([`crate::pin_geometry::find_pin_edge`]).
+pub fn iterm_edge(db: &Db, inst: &str, term: &str) -> Res<crate::pins::PinEdge> {
+    let b = db.inst_bbox(inst)?;
+    let bounds = if b.len() == 4 { Rect { x_min: b[0], y_min: b[1], x_max: b[2], y_max: b[3] } } else { return Err(format!("instance {inst} has no box").into()) };
+    let boxes: Vec<Rect> = iterm_shapes(db, inst, term)?.into_iter().filter(|&(n, _)| is_routing_layer(db, n)).map(|(_, r)| r).collect();
+    Ok(crate::pin_geometry::find_pin_edge(bounds, &boxes))
+}
