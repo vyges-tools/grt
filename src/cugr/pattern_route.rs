@@ -287,6 +287,21 @@ pub struct DagNode {
     pub costs: Vec<f64>,
     /// Per layer, per child: `(path index, layer)`.
     pub best_paths: Vec<Vec<(i32, i32)>>,
+    /// The capacitance around the node the delay cost reads (`PatternRoutingNode::Load`).
+    pub load: Load,
+}
+
+/// `PatternRoutingNode::Load` (OpenROAD #12450): the sink pins and estimated wire (F) below the
+/// node, the part of that on the branch holding the driver, and — for a node with the driver at
+/// or below it — everything it reaches other than through that branch (its vias' load).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Load {
+    pub subtree_cap: f32,
+    pub driver_branch_cap: f32,
+    pub off_driver_cap: f32,
+    pub has_driver: bool,
+    pub done: bool,
+    pub off_driver_done: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -298,7 +313,7 @@ pub struct Dag {
 impl Dag {
     fn add(&mut self, p: Point, fixed: Interval, optional: bool) -> usize {
         let index = self.nodes.len();
-        self.nodes.push(DagNode { p, index, fixed, optional, children: Vec::new(), paths: Vec::new(), costs: Vec::new(), best_paths: Vec::new() });
+        self.nodes.push(DagNode { p, index, fixed, optional, children: Vec::new(), paths: Vec::new(), costs: Vec::new(), best_paths: Vec::new(), load: Load::default() });
         index
     }
 
@@ -602,7 +617,7 @@ pub struct CostContext<'a> {
 /// bottom, walking up from it: each child's cheapest so far; once at or above the interval's top,
 /// the via stack from low plus those children is a candidate for this layer. Then each layer
 /// takes the layer above's cost where cheaper, top down.
-fn calculate_routing_costs(dag: &mut Dag, node: usize, net: &GrNet, cx: &CostContext<'_>) {
+fn calculate_routing_costs(dag: &mut Dag, node: usize, net: &GrNet, cx: &CostContext<'_>, delay_aware: bool) {
     if !dag.nodes[node].costs.is_empty() {
         return;
     }
@@ -613,7 +628,7 @@ fn calculate_routing_costs(dag: &mut Dag, node: usize, net: &GrNet, cx: &CostCon
         child_costs[child_index] = vec![(f64::MAX, -1); num_layers];
         let child_paths = dag.nodes[node].paths[child_index].clone();
         for (path_index, &path) in child_paths.iter().enumerate() {
-            calculate_routing_costs(dag, path, net, cx);
+            calculate_routing_costs(dag, path, net, cx, delay_aware);
             let (np, pp) = (dag.nodes[node].p, dag.nodes[path].p);
             let direction = if np.x == pp.x { V } else { H };
             for layer in cx.grid.min_routing_layer..num_layers {
@@ -624,6 +639,11 @@ fn calculate_routing_costs(dag: &mut Dag, node: usize, net: &GrNet, cx: &CostCon
                 if net.is_inside_layer_range(layer as i32) {
                     let wire = cx.grid.wire_cost(layer, np, pp, net.ndr_cost(layer), cx.constants, cx.cost_multiplier).expect("a path is aligned by construction");
                     cost = dag.nodes[path].costs[layer] + wire;
+                    // A critical net also pays the wire's Elmore delay (#12450), added after.
+                    if delay_aware {
+                        let load = wire_load(dag, node, path);
+                        cost += cx.grid.wire_delay_cost(cx.design, layer, np, pp, net.ndr_width(layer), net.ndr_cost(layer), load, f64::from(net.driver_resistance), net.criticality);
+                    }
                 }
                 if cost < child_costs[child_index][layer].0 {
                     child_costs[child_index][layer] = (cost, path_index as i32);
@@ -640,7 +660,8 @@ fn calculate_routing_costs(dag: &mut Dag, node: usize, net: &GrNet, cx: &CostCon
         }
     }
     let p = n.p;
-    let via_costs = layer_via_costs(net, p, cx);
+    let vload = if delay_aware { Some(via_load(&n.load)) } else { None };
+    let via_costs = layer_via_costs(net, p, cx, vload);
     let range = net.layer_range;
     let fixed = if n.fixed.is_valid() {
         Interval::new(n.fixed.low.min(num_layers as i32 - 1), n.fixed.high.max(range.min_layer))
@@ -695,7 +716,7 @@ pub struct LayerViaCosts {
 /// pad is the pad cost of a via ending on k, the bottom pad of one starting on k; an intermediate
 /// layer's pad costs the LARGER of the two (pad cost never falls with pad length) and accumulates
 /// into `mid_pad`. Each pad cost is `getStackPadCost`: the wire cost of the pad on its flank edges.
-pub fn layer_via_costs(net: &GrNet, p: Point, cx: &CostContext<'_>) -> Vec<LayerViaCosts> {
+pub fn layer_via_costs(net: &GrNet, p: Point, cx: &CostContext<'_>, via_load: Option<f64>) -> Vec<LayerViaCosts> {
     let num_layers = cx.grid.num_layers;
     let factor = |l: usize| net.ndr_costs.get(l).copied().unwrap_or(1.0);
     let pad_cost = |layer: usize, low: usize, high: usize| -> f64 {
@@ -708,7 +729,12 @@ pub fn layer_via_costs(net: &GrNet, p: Point, cx: &CostContext<'_>) -> Vec<Layer
     let mut costs = vec![LayerViaCosts::default(); num_layers];
     for l in 0..num_layers {
         if l > 0 {
-            let unit = cx.grid.unit_via_cost * factor(l - 1).max(factor(l));
+            let mut unit = cx.grid.unit_via_cost * factor(l - 1).max(factor(l));
+            // A critical net's via pays its delay driving the node's via load (#12450): climbing
+            // pays off only when the upper layer's delay savings beat it.
+            if let Some(load) = via_load {
+                unit += cx.grid.via_delay_cost(l - 1, load, net.criticality);
+            }
             costs[l].unit = costs[l - 1].unit + unit;
             costs[l].mid_pad = costs[l - 1].mid_pad;
             costs[l].top_pad = pad_cost(l, l - 1, l);
@@ -802,15 +828,105 @@ fn get_routing_tree(dag: &Dag, node: usize, parent_layer: i32, tree: &mut GrTree
     Ok(routing_node)
 }
 
-/// `run()`: the DP from the root, then the tree it chose.
+/// `run()`: the delay cost's loads for a critical net, the DP from the root, then the tree it chose.
+///
+/// Upstream rules (OpenROAD #12450): the delay cost is on for a net of positive criticality, with
+/// a delay model and pin caps. Each pin's cap is added to its chosen access point's cell, in pin
+/// order (pins sharing a cell sum); the driver is the driver pin's chosen cell. Then
+/// [`compute_loads`] from the root, the root's off-driver load its subtree less its driver branch,
+/// and [`compute_off_driver_loads`] from the root.
 pub fn run(dag: &mut Dag, net: &GrNet, cx: &CostContext<'_>) -> Result<GrTree, PatternError> {
     let root = dag.root;
-    calculate_routing_costs(dag, root, net, cx);
+    let delay_aware = net.criticality > 0.0 && cx.grid.has_delay_model() && !net.pin_caps.is_empty();
+    if delay_aware {
+        let mut pin_caps: std::collections::HashMap<Point, f32> = std::collections::HashMap::new();
+        for (&pin, &(p, _)) in &net.preferred_aps {
+            *pin_caps.entry(p).or_insert(0.0) += net.pin_caps[pin];
+        }
+        let driver = net.driver_access_point();
+        compute_loads(dag, root, &pin_caps, driver, cx.grid);
+        let l = &mut dag.nodes[root].load;
+        l.off_driver_cap = l.subtree_cap - l.driver_branch_cap;
+        compute_off_driver_loads(dag, root, cx.grid);
+    }
+    calculate_routing_costs(dag, root, net, cx, delay_aware);
     let mut tree = GrTree::default();
     get_routing_tree(dag, root, -1, &mut tree, net, cx.grid.num_layers)?;
     // The arena's root is the first node added; keep it at index 0.
     debug_assert!(!tree.nodes.is_empty());
     Ok(tree)
+}
+
+/// `computeLoads(node)` (OpenROAD #12450), memoised on `done`: a pin node takes its cell's pin cap
+/// and is the driver's when its cell is the driver's; then per child, every path's loads first,
+/// and the FIRST path stands for the child (all its paths reach the same pins): its subtree cap
+/// plus the reference-layer wire cap over the centre distance is the branch cap (f64, stored f32),
+/// summed into the subtree; the first branch holding the driver marks the node and is its driver
+/// branch.
+pub fn compute_loads(dag: &mut Dag, node: usize, pin_caps: &std::collections::HashMap<Point, f32>, driver: Option<Point>, grid: &GridGraph) {
+    if dag.nodes[node].load.done {
+        return;
+    }
+    dag.nodes[node].load.done = true;
+    let p = dag.nodes[node].p;
+    if dag.nodes[node].fixed.is_valid() {
+        if let Some(&cap) = pin_caps.get(&p) {
+            dag.nodes[node].load.subtree_cap = cap;
+        }
+        dag.nodes[node].load.has_driver = driver == Some(p);
+    }
+    let wire_cap = grid.delay.ref_cap_per_dbu;
+    for child in 0..dag.nodes[node].paths.len() {
+        let child_paths = dag.nodes[node].paths[child].clone();
+        for &path in &child_paths {
+            compute_loads(dag, path, pin_caps, driver, grid);
+        }
+        let front = child_paths[0];
+        let fl = dag.nodes[front].load;
+        let branch_cap = (f64::from(fl.subtree_cap) + wire_cap * f64::from(grid.distance(p, dag.nodes[front].p))) as f32;
+        let load = &mut dag.nodes[node].load;
+        load.subtree_cap += branch_cap;
+        if fl.has_driver && !load.has_driver {
+            load.has_driver = true;
+            load.driver_branch_cap = branch_cap;
+        }
+    }
+}
+
+/// `computeOffDriverLoads(node)` (OpenROAD #12450): down the driver side, per path holding the
+/// driver and not yet done, its off-driver cap is the node's plus the wire to it plus the path's
+/// other branches (`subtree - driver branch`), in f64 and stored f32 — per path, so a detour's
+/// extra wire stays on its own side.
+pub fn compute_off_driver_loads(dag: &mut Dag, node: usize, grid: &GridGraph) {
+    let (p, off) = (dag.nodes[node].p, dag.nodes[node].load.off_driver_cap);
+    for child in 0..dag.nodes[node].paths.len() {
+        let child_paths = dag.nodes[node].paths[child].clone();
+        for &path in &child_paths {
+            let pp = dag.nodes[path].p;
+            let pl = &mut dag.nodes[path].load;
+            if !pl.has_driver || pl.off_driver_done {
+                continue;
+            }
+            pl.off_driver_done = true;
+            pl.off_driver_cap = (f64::from(off) + grid.delay.ref_cap_per_dbu * f64::from(grid.distance(p, pp)) + f64::from(pl.subtree_cap) - f64::from(pl.driver_branch_cap)) as f32;
+            compute_off_driver_loads(dag, path, grid);
+        }
+    }
+}
+
+/// `wireLoad(node, path)`: the side away from the driver — the node's off-driver cap when the
+/// path holds the driver, else the path's subtree.
+fn wire_load(dag: &Dag, node: usize, path: usize) -> f64 {
+    if dag.nodes[path].load.has_driver {
+        f64::from(dag.nodes[node].load.off_driver_cap)
+    } else {
+        f64::from(dag.nodes[path].load.subtree_cap)
+    }
+}
+
+/// `viaLoad(node)`: what the node's vias drive.
+fn via_load(load: &Load) -> f64 {
+    f64::from(if load.has_driver { load.off_driver_cap } else { load.subtree_cap })
 }
 
 /// What one net's pattern route leaves, for the trace.
@@ -948,6 +1064,40 @@ pub(crate) mod tests {
         n
     }
 
+    // Upstream rules (PatternRoute computeLoads / computeOffDriverLoads / wireLoad, OpenROAD
+    // #12450): a pin node holds its cell's cap; each child's branch cap is its subtree plus the
+    // reference-layer wire cap over the gcell-centre distance; the first branch with the driver is
+    // the driver branch; the root's off-driver load is its subtree less that; down the driver side
+    // each path's is the parent's plus the wire plus its own non-driver branches. A wire toward
+    // the driver carries the node's off-driver load, a wire away the path's subtree.
+    #[test]
+    fn loads_split_at_the_driver_branch() {
+        let mut c = router();
+        c.grid.delay.ref_cap_per_dbu = 1e-3; // 1 per gcell (1000 dbu)
+        let mut dag = Dag::default();
+        let pin = Interval::point(0);
+        let root = dag.add(Point::new(0, 0), pin, false);
+        let a = dag.add(Point::new(3, 0), pin, false);
+        let b = dag.add(Point::new(0, 2), pin, false);
+        dag.root = root;
+        dag.construct_paths(root, a);
+        dag.construct_paths(root, b);
+        let caps: std::collections::HashMap<Point, f32> = [(Point::new(0, 0), 1.0), (Point::new(3, 0), 2.0)].into_iter().collect();
+        compute_loads(&mut dag, root, &caps, Some(Point::new(0, 2)), &c.grid);
+        let l = dag.nodes[root].load;
+        assert_eq!((l.subtree_cap, l.driver_branch_cap, l.has_driver), (8.0, 2.0, true), "1 + (2 + 3) + (0 + 2)");
+        dag.nodes[root].load.off_driver_cap = l.subtree_cap - l.driver_branch_cap;
+        compute_off_driver_loads(&mut dag, root, &c.grid);
+        let pb = dag.nodes[root].paths[1][0];
+        let pa = dag.nodes[root].paths[0][0];
+        assert_eq!(dag.nodes[pb].load.off_driver_cap, 8.0, "6 + wire 2 + 0 - 0");
+        assert_eq!(dag.nodes[pa].load.off_driver_cap, 0.0, "off the driver side: never set");
+        assert_eq!(wire_load(&dag, root, pb), 6.0, "toward the driver: the root's off-driver load");
+        assert_eq!(wire_load(&dag, root, pa), 2.0, "away: the sink's subtree");
+        assert_eq!(via_load(&dag.nodes[pb].load), 8.0);
+        assert_eq!(via_load(&dag.nodes[pa].load), 2.0);
+    }
+
     // Upstream rule (GridGraph `selectShapeAccessPoint`): strictly more accessible, or as
     // accessible and strictly nearer the bbox centre, wins; a tie keeps the FIRST. The chosen
     // location's layer interval spans every cell of the pin at that location.
@@ -1035,7 +1185,7 @@ pub(crate) mod tests {
         dag.nodes[node].children.push(child);
         dag.nodes[node].paths = vec![vec![child]];
         let cx = CostContext { grid: &c.grid, design: &c.design, constants: &c.constants, cost_multiplier: 1.0 };
-        calculate_routing_costs(&mut dag, node, &n, &cx);
+        calculate_routing_costs(&mut dag, node, &n, &cx, false);
         assert_eq!(dag.nodes[node].costs[1], 13.0);
         assert_eq!(dag.nodes[node].best_paths[1], vec![(0, 1)], "the tie keeps m2's own path");
     }
@@ -1071,7 +1221,7 @@ pub(crate) mod tests {
         r.design.via_demand_length_upper = vec![200.0, 120.0, 400.0, 0.0];
         let n = net(&r.grid, &[&[(1, 2, 2)]]);
         let cx = CostContext { grid: &r.grid, design: &r.design, constants: &r.constants, cost_multiplier: 1.0 };
-        let v = layer_via_costs(&n, Point::new(2, 2), &cx);
+        let v = layer_via_costs(&n, Point::new(2, 2), &cx, None);
         for l in 1..3 {
             assert_eq!(v[l].mid_pad, v[l - 1].mid_pad + v[l].top_pad.max(v[l].bottom_pad), "layer {l}");
             assert_eq!(v[l].unit, v[l - 1].unit + r.grid.unit_via_cost);
