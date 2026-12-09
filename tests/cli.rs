@@ -108,6 +108,19 @@ fn the_tiny_design_is_routed_and_its_guides_named() {
     assert!(std::fs::metadata(&guides).unwrap().len() > 0);
 }
 
+/// Upstream rule (GlobalRouter.tcl, OpenROAD #12450): a `-use_cugr` call naming a FastRoute-only
+/// timing flag warns GRT-0717 before routing; the same call without one does not.
+#[test]
+fn a_cugr_call_with_critical_nets_percentage_warns_grt_0717() {
+    let warned = |step: serde_json::Value, name: &str| {
+        let (o, _) = route(name, serde_json::json!({ "lefs": [data("tiny.lef")], "def": data("tiny.def"), "steps": [step] }), &["--json"]);
+        let events: Vec<serde_json::Value> = String::from_utf8_lossy(&o.stderr).lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        events.iter().any(|e| e["code"] == "GRT-0717" && e["severity"] == "warn")
+    };
+    assert!(warned(serde_json::json!({ "cmd": "global_route", "use_cugr": true, "critical_nets_percentage": 10.0 }), "w717.json"));
+    assert!(!warned(serde_json::json!({ "cmd": "global_route", "use_cugr": true }), "n717.json"));
+}
+
 /// `-o FILE` writes the report there and nothing on stdout.
 #[test]
 fn the_report_goes_to_the_file_o_names() {
