@@ -819,7 +819,7 @@ fn repair_antennas(db: &mut Db, opts: &RouteOptions, step: &Value, diode: Option
             // IncrementalGRoute::updateRoutes → updateDirtyRoutesCugr.
             let branches = |x: &[i32], y: &[i32], d: usize, a: f32| stt(x, y, d, a).branch.iter().map(|b| (b.x, b.y, b.n)).collect::<Vec<_>>();
             let mut trace = vyges_grt::dbg::cugr_out().ok_or(()).ok().map(|_| Vec::new());
-            let res = vyges_grt::cugr::route::update_dirty_routes_cugr(db, opts, c, cg, &nets_to_repair, &branches, log, trace.as_mut());
+            let res = vyges_grt::cugr::route::update_dirty_routes_cugr(db, opts, c, cg, &nets_to_repair, &|_: &str| None, &branches, log, trace.as_mut());
             if let (Ok(path), Some(t)) = (vyges_grt::dbg::cugr_out().ok_or(()), &trace) {
                 let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(at(&path))?;
                 std::io::Write::write_all(&mut f, (t.join("\n") + "\n").as_bytes()).map_err(err)?;
@@ -1709,7 +1709,9 @@ fn run(job: &Value) -> Result<Value, Fail> {
                         let list = dirty.in_block_order(&db.net_names());
                         let branches = |x: &[i32], y: &[i32], d: usize, a: f32| stt(x, y, d, a).branch.iter().map(|b| (b.x, b.y, b.n)).collect::<Vec<_>>();
                         let mut trace = vyges_grt::dbg::cugr_out().ok_or(()).ok().map(|_| Vec::new());
-                        let res = vyges_grt::cugr::route::update_dirty_routes_cugr(&mut db, &opts, c, cg, &list, &branches, &mut log, trace.as_mut());
+                        // `restoreRouteFromGuides`: the nets an undone ECO asked back, with the guides it gave them.
+                        let restore = |n: &str| dirty.restore_requested(n).then(|| db_guides.get(n).cloned().unwrap_or_default());
+                        let res = vyges_grt::cugr::route::update_dirty_routes_cugr(&mut db, &opts, c, cg, &list, &restore, &branches, &mut log, trace.as_mut());
                         if let (Ok(path), Some(t)) = (vyges_grt::dbg::cugr_out().ok_or(()), &trace) {
                             let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(at(&path))?;
                             std::io::Write::write_all(&mut f, (t.join("\n") + "\n").as_bytes()).map_err(err)?;

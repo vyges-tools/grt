@@ -1030,6 +1030,7 @@ pub fn update_dirty_routes_cugr(
     cugr: &mut Cugr,
     cg: &mut CugrGuides,
     dirty: &[String],
+    restore: &dyn Fn(&str) -> Option<Vec<crate::Guide>>,
     stt: SteinerBuilder<'_>,
     log: &mut dyn crate::log::Sink,
     mut trace: Option<&mut Vec<String>>,
@@ -1058,18 +1059,46 @@ pub fn update_dirty_routes_cugr(
     let mut index: std::collections::HashMap<String, usize> = cugr.nets.iter().enumerate().map(|(k, n)| (n.name.clone(), k)).collect();
     let mut queued = Vec::new();
     let mut rerouted: Vec<String> = Vec::new();
+    let pin_grid = crate::pins::PinGrid {
+        die: t.core.area,
+        tile_size: t.core.tile_size,
+        x_grids: t.core.x_grids,
+        y_grids: t.core.y_grids,
+        directions: t.tech.routing_layers.iter().map(|l| (l.routing_level, l.direction)).collect(),
+        tracks: t.tracks.iter().map(|r| (r.layer_index, (r.location, r.track_pitch))).collect(),
+        use_cugr: true,
+    };
+    // The nets restored from their guides, in dirty order (their pins are synced after the route).
+    let mut restored_nets: Vec<String> = Vec::new();
     for name in dirty {
         let Some((_, new_pins)) = discovered.iter().find(|(n, _)| &n.name == name) else {
             return Err(format!("cugr: dirty net {name} is not one the global router holds — not modelled").into());
         };
         let new_pins: Vec<crate::pins::NetPin> = new_pins.iter().map(|(p, _)| p.clone()).collect();
         let moved = pins_moved(cg.pins.get(name).map_or(&[][..], |v| v.as_slice()), &new_pins);
-        let has_route = cg.routes.get(name).is_some_and(|r| !r.is_empty());
-        let reroute = !has_route || moved;
         if let Some(tr) = trace.as_deref_mut() {
-            tr.push(format!("VYGC|dirty|{name}|route={}|moved={}|reroute={}", i32::from(has_route), i32::from(moved), i32::from(reroute)));
+            let has_route = cg.routes.get(name).is_some_and(|r| !r.is_empty());
+            tr.push(format!("VYGC|dirty|{name}|route={}|moved={}|reroute={}", i32::from(has_route), i32::from(moved), i32::from(!has_route || moved)));
         }
         cg.pins.insert(name.clone(), new_pins);
+        // Journal-restored nets get their pre-change routing back from the guides instead of a
+        // reroute (`loadRoutingFromDBGuides`); a failed restore forces the reroute.
+        let guides = restore(name);
+        let restore_requested = guides.is_some();
+        let restored = match guides.filter(|g| !g.is_empty()) {
+            Some(g) => load_routing_from_db_guides(db, cugr, cg, &facts, &drivers, &index, &pin_grid, t.max_routing_layer, name, &g, log, trace.as_deref_mut())?,
+            None => false,
+        };
+        if restored {
+            restored_nets.push(name.clone());
+        }
+        let has_route = cg.routes.get(name).is_some_and(|r| !r.is_empty());
+        let reroute = !restored && (!has_route || restore_requested || moved);
+        if let Some(tr) = trace.as_deref_mut() {
+            if restore_requested {
+                tr.push(format!("VYGC|restore|{name}|restored={}|reroute={}", i32::from(restored), i32::from(reroute)));
+            }
+        }
         if reroute {
             // CUGR::updateNet: the design re-reads the net (Design::updateNet), then a held net's
             // GRNet is rebuilt in place, and a new one is appended — unless the design never
@@ -1104,7 +1133,7 @@ pub fn update_dirty_routes_cugr(
                 }
             }
             rerouted.push(name.clone());
-        } else {
+        } else if !restored {
             // `else if (!restored)`: CUGR keeps the net's previous pins, so it must not reroute it.
             cugr.mark_net_stale(index.get(name).copied(), trace.as_deref_mut());
         }
@@ -1130,15 +1159,6 @@ pub fn update_dirty_routes_cugr(
     }
     // findRoutingCugr over the rerouted nets.
     let grid_pins = |pins: &[crate::pins::NetPin]| -> Vec<crate::findrouting::GridPin> { pins.iter().map(|p| (p.on_grid.0, p.on_grid.1, p.connection_layer)).collect() };
-    let pin_grid = crate::pins::PinGrid {
-        die: t.core.area,
-        tile_size: t.core.tile_size,
-        x_grids: t.core.x_grids,
-        y_grids: t.core.y_grids,
-        directions: t.tech.routing_layers.iter().map(|l| (l.routing_level, l.direction)).collect(),
-        tracks: t.tracks.iter().map(|r| (r.layer_index, (r.location, r.track_pitch))).collect(),
-        use_cugr: true,
-    };
     let mut remaining = Vec::new();
     for name in &rerouted {
         // getNetRoute: nothing for a net CUGR does not hold.
@@ -1158,6 +1178,15 @@ pub fn update_dirty_routes_cugr(
         remaining.push(RemainingNet { name: name.clone(), made: crate::makes_fastroute_net(pins.len(), f.has_wire, || false), pins: grid_pins(pins) });
     }
     add_remaining_guides(&mut cg.routes, &remaining, t.min_routing_layer, t.max_routing_layer, db.block_get_max_routing_layer()).map_err(|e| format!("{e:?}"))?;
+    // Restored nets keep their guide-derived route; their pins are synced to the access points
+    // the restore recorded (`updatePinAccessPoints`), as after a route.
+    for name in &restored_nets {
+        if let (Some(&k), Some(pins)) = (index.get(name), cg.pins.get_mut(name)) {
+            for pin in pins.iter_mut() {
+                update_pin_access_point(cugr, &cugr.nets[k], pin, &pin_grid, t.max_routing_layer);
+            }
+        }
+    }
     // saveGuides(rerouted) then saveGuides(nets_to_repair): every dirty or moved net with a
     // route; a rerouted one without is cleared. A moved net is never dirty (the relief skips
     // candidates and stale nets), so none is written twice.
@@ -1184,6 +1213,55 @@ pub fn update_dirty_routes_cugr(
         cugr.incremental_congestion_report_pending = true;
     }
     Ok((saved, moved_names))
+}
+
+/// `GlobalRouter::loadRoutingFromDBGuides` under CUGR, for a net an undone ECO asked to be restored
+/// from its (non-empty) guides. Returns whether it was restored.
+///
+/// Upstream rules, in order: the route is rebuilt from the guides (`boxToGlobalRouting` per guide,
+/// `dedupViaSegments`, `addImplicitVias`) and handed to `CUGR::restoreNetRoute`, which rebuilds
+/// the net from the design as it now stands and adopts the route's tree if every pin lands on it.
+/// A failed restore clears the route and warns GRT-0304 (no pin list under CUGR). On success the
+/// pins move to the access points the restore chose (`updatePinAccessPoints`), and only then is
+/// the route merged against them (`mergeSegments`, OpenROAD #12616): a pin's grid point is not
+/// merged through.
+#[allow(clippy::too_many_arguments)]
+fn load_routing_from_db_guides(db: &Db, cugr: &mut Cugr, cg: &mut CugrGuides, facts: &super::design::DesignFacts, drivers: &[String],
+                               index: &std::collections::HashMap<String, usize>, pin_grid: &crate::pins::PinGrid, max_routing_layer: i32,
+                               name: &str, guides: &[crate::Guide], log: &mut dyn crate::log::Sink, trace: Option<&mut Vec<String>>) -> Res<bool> {
+    let tile = cg.jumper_grid.grid.tile_size;
+    let mut route = Vec::new();
+    for g in guides {
+        crate::restore::box_to_global_routing((g.box_.x_min, g.box_.y_min, g.box_.x_max, g.box_.y_max), g.layer, g.via_layer, tile, &mut route);
+    }
+    crate::restore::dedup_via_segments(&mut route);
+    crate::restore::add_implicit_vias(&mut route);
+    let Some(&k) = index.get(name) else {
+        return Err(format!("cugr: restoring net {name}, which CUGR does not hold (re-admitted by restoreNetRoute), is not modelled").into());
+    };
+    let fi = facts.nets.iter().position(|f| f.name == name).ok_or("a restored net missing from the database")?;
+    cugr.design.update_net(&facts.nets[fi], fi, cg.min_routing_layer, cg.max_routing_layer, facts.min_layer_for_clock, facts.max_layer_for_clock);
+    let (pins, range) = (cugr.design.nets[k].pins.clone(), cugr.design.nets[k].layer_range);
+    let ndr = net_ndr_costs(db, name, cugr.grid.num_layers)?;
+    let widths = net_ndr_widths(db, name, cugr.grid.num_layers)?;
+    let mut commits = Vec::new();
+    let answer = cugr.restore_net_route_rebuilt(k, &route, pins, range, &drivers[fi], ndr, widths, &mut commits).map_err(|e| format!("cugr: {e:?}"))?;
+    if let Some(tr) = trace {
+        tr.push(format!("VYGC|restore_net_route|{name}|{}|segments={}", if matches!(answer, super::restore::Restore::Ok(_)) { "ok" } else { "fail" }, route.len()));
+    }
+    if !matches!(answer, super::restore::Restore::Ok(_)) {
+        cg.routes.insert(name.to_string(), Vec::new());
+        log.warn("GRT", 304, format!("Fail to restore routing segments from guides for net {name}."));
+        return Ok(false);
+    }
+    let pins = cg.pins.get_mut(name).ok_or("a restored net without pins")?;
+    for pin in pins.iter_mut() {
+        update_pin_access_point(cugr, &cugr.nets[k], pin, pin_grid, max_routing_layer);
+    }
+    let grid_pins: Vec<crate::findrouting::GridPin> = pins.iter().map(|p| (p.on_grid.0, p.on_grid.1, p.connection_layer)).collect();
+    crate::findrouting::merge_segments(&grid_pins, &mut route, db.block_get_min_routing_layer());
+    cg.routes.insert(name.to_string(), route);
+    Ok(true)
 }
 
 /// The global router's nets as `saveGuides` reads them, in block order: each held net's route and

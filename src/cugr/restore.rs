@@ -122,7 +122,6 @@ impl Cugr {
         let Some(tree) = build_tree_from_route(&self.grid, route) else {
             return Ok(Restore::Fail("tree".into()));
         };
-        let occupied: HashSet<u64> = tree.nodes.iter().map(|n| hash_cell(&self.grid, n.layer, n.p)).collect();
         if self.nets[k].routing_tree.is_some() {
             self.commit_net(k, true, commits)?;
         }
@@ -135,6 +134,36 @@ impl Cugr {
         net.preferred_aps.clear();
         net.routing_tree = None;
         net.adopted = false;
+        self.adopt_tree(k, tree, commits)
+    }
+
+    /// `restoreNetRoute(net, route)` after the DATABASE changed (an undone ECO moved the net's
+    /// instances back): the net is rebuilt from the design's current pins exactly as `updateNet`
+    /// rebuilds it — old demand released, a fresh GRNet keeping its peak criticality, its rule's
+    /// factors, soft-demoted if it was — but not queued; then the same pin binding and adoption as
+    /// [`Cugr::restore_net_route`]. An empty route or one the tree builder rejects fails with
+    /// nothing changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_net_route_rebuilt(&mut self, k: usize, route: &[GSegment], pins: Vec<super::design::CugrPin>, layer_range: super::design::LayerRange,
+                                     driver_term: &str, ndr_costs: Vec<f64>, ndr_widths: Vec<i32>, commits: &mut Vec<Commit>) -> Result<Restore, super::StageError> {
+        if route.is_empty() {
+            return Ok(Restore::Fail("empty".into()));
+        }
+        let Some(tree) = build_tree_from_route(&self.grid, route) else {
+            return Ok(Restore::Fail("tree".into()));
+        };
+        let mut not_queued = Vec::new();
+        self.update_net(k, pins, layer_range, driver_term, ndr_costs, ndr_widths, &mut not_queued)?;
+        self.adopt_tree(k, tree, commits)
+    }
+
+    /// `restoreNetRoute`'s tail: each pin, in order, binds to its FIRST access cell the tree
+    /// occupies (on that cell's layer alone); a pin with none fails the restore (the old demand is
+    /// already gone, no tree). Then the covering pins share, the tree is set, marked ADOPTED, and
+    /// its demand committed.
+    fn adopt_tree(&mut self, k: usize, tree: GrTree, commits: &mut Vec<Commit>) -> Result<Restore, super::StageError> {
+        let occupied: HashSet<u64> = tree.nodes.iter().map(|n| hash_cell(&self.grid, n.layer, n.p)).collect();
+        let net = &mut self.nets[k];
         for pin in 0..net.num_pins() {
             // A port on a same-net pin's metal takes that pin's access point below (#12254).
             if net.covering_pins.contains_key(&pin) {
@@ -250,6 +279,43 @@ mod tests {
         assert_eq!(c.restore_net_route(0, &short, &mut commits).unwrap(), Restore::Fail("pin 1".into()));
         assert!(c.nets[0].routing_tree.is_none());
         assert!(c.grid.graph_edges.iter().flatten().flatten().all(|e| e.demand.abs() < 1e-12), "the old demand was released");
+    }
+
+    fn pin_at(index: usize, name: &str, cell_x: i32) -> crate::cugr::design::CugrPin {
+        crate::cugr::design::CugrPin {
+            index,
+            name: name.into(),
+            is_port: false,
+            shapes: vec![crate::cugr::design::BoxOnLayer { layer: 0, b: BoxT::new(cell_x * 1000 + 400, 1400, cell_x * 1000 + 600, 1600) }],
+            access_points: Vec::new(),
+            pad_or_block_edge: None,
+            covering_iterm: None,
+        }
+    }
+
+    // Upstream rule (CUGR `restoreNetRoute`, as reached from `loadRoutingFromDBGuides` after an
+    // undone ECO): the net is rebuilt from the design's CURRENT pins (`design_->updateNet`, a fresh
+    // GRNet keeping its peak criticality) before the pins are bound to the route's tree. A route
+    // that reaches where a pin now stands is adopted even though the held net's pin was elsewhere.
+    #[test]
+    fn a_guide_restore_rebuilds_the_net_from_the_design_first() {
+        let mut c = router();
+        let range = crate::cugr::design::LayerRange { min_layer: 0, max_layer: 2 };
+        c.design.nets.push(crate::cugr::design::CugrNet { index: 0, name: "n".into(), pins: vec![pin_at(0, "a", 1), pin_at(1, "b", 3)], layer_range: range, facts_index: 0 });
+        let mut held = GrNet::new(&c.design.nets[0], "", &c.grid).unwrap();
+        held.criticality = 0.5;
+        c.nets.push(held);
+        // The pin `b` now stands in cell 4; the restored route runs m3 from cell 1 to cell 4, with
+        // stacks down to m1 at both ends.
+        let route = [seg((1500, 1500, 1), (1500, 1500, 3)), seg((1500, 1500, 3), (4500, 1500, 3)), seg((4500, 1500, 1), (4500, 1500, 3))];
+        let mut commits = Vec::new();
+        let mut stale = c.clone();
+        assert_eq!(stale.restore_net_route(0, &route, &mut commits).unwrap(), Restore::Fail("pin 1".into()), "the held net's pin b is still in cell 3");
+        let moved = vec![pin_at(0, "a", 1), pin_at(1, "b", 4)];
+        assert!(matches!(c.restore_net_route_rebuilt(0, &route, moved, range, "", vec![1.0; 3], vec![0; 3], &mut commits).unwrap(), Restore::Ok(_)));
+        assert_eq!(c.nets[0].preferred_aps[&1], (Point::new(4, 1), Interval::point(0)));
+        assert!(c.nets[0].adopted);
+        assert_eq!(c.nets[0].criticality, 0.5, "the peak criticality is kept");
     }
 
     // Upstream rule (GridGraph `commitTree`, adopted): a WRONG-WAY span in an adopted tree is
