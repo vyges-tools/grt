@@ -148,8 +148,8 @@ fn read_nets(db: &Db, clock_nets: &BTreeSet<String>, masters: &mut BTreeMap<Stri
             // (`getAccessPoints`: master pins by ascending id, each pin's in stored order).
             let (ix, iy) = db.inst_location(inst);
             let mut stored = db.iterm_pref_access_points(inst, term)?;
-            // Upstream rule (CUGR `findODBAccessPoints`, unlike FastRoute): preferred first; only a
-            // non-core pin with NO preferred point falls back to every point.
+            // Upstream rule (CUGR `findODBAccessPoints`; FastRoute too since OpenROAD #12534):
+            // preferred first; only a non-core pin with NO preferred point falls back to every point.
             if stored.is_empty() && !db.master_is_core(&master) {
                 stored = db.iterm_access_points(inst, term)?;
             }

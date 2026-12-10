@@ -676,19 +676,19 @@ fn all_layer_edge_costs(n: &RouterNet, num_layers: usize) -> Vec<i8> {
 /// `edge_capacity` is FastRoute's: a pad or macro pin that cannot reach its on-grid position is
 /// moved toward its instance's edge. `None` is CUGR's side, which has no FastRoute capacities and
 /// skips that heuristic (`findOnGridPositions`, `!use_cugr_`).
-/// `findPinAccessPointPositions` for an instance terminal: a core pin's PREFERRED access points
+/// `findPinAccessPointPositions` for an instance terminal: its PREFERRED access points
 /// (`getPrefAccessPoints`), offset by the instance's location (orientation R0 — the router stores
-/// them oriented), as `(routing level, x, y)`.
+/// them oriented), as `(routing level, x, y)`; a NON-core pin with none reads every access point
+/// instead ([`iterm_ap_source`]).
 ///
-/// A NON-core pin reads EVERY access point instead (`dbITerm::getAccessPoints`), even when it has
-/// preferred ones: the detailed router assigns non-core cells none, so all of them keep the guides
-/// covering at least one. That container is a map keyed by master pin and compared by object id,
-/// so the order is master pins by ascending id, each pin's points in stored order — what
+/// `dbITerm::getAccessPoints` is a map keyed by master pin and compared by object id, so the
+/// order is master pins by ascending id, each pin's points in stored order — what
 /// `Db::iterm_access_points` returns.
 fn iterm_access_points(db: &Db, inst: &str, term: &str, is_core: bool) -> Res<Vec<AccessPoint>> {
     let (ix, iy) = db.inst_location(inst);
-    let stored = match iterm_ap_source(is_core) {
-        ApSource::Preferred => db.iterm_pref_access_points(inst, term)?,
+    let preferred = db.iterm_pref_access_points(inst, term)?;
+    let stored = match iterm_ap_source(is_core, preferred.is_empty()) {
+        ApSource::Preferred => preferred,
         ApSource::Every => db.iterm_access_points(inst, term)?,
     };
     Ok(placed_access_points(stored, (ix, iy)))
@@ -703,11 +703,13 @@ pub(crate) enum ApSource {
     Every,
 }
 
-/// FastRoute's `findPinAccessPointPositions` (`all_access_points` false): a core pin reads its
-/// preferred points — and only those, even when there are none; any other pin reads every point,
-/// even when it has preferred ones.
-pub(crate) fn iterm_ap_source(is_core: bool) -> ApSource {
-    if is_core { ApSource::Preferred } else { ApSource::Every }
+/// FastRoute's `findPinAccessPointPositions` (`all_access_points` false), since OpenROAD #12534:
+/// every pin reads its preferred points first; a core pin keeps them even when there are none,
+/// and only a NON-core pin with none falls back to every point (the detailed router now gives pad
+/// and macro pins preferred points too, at the core-facing edge; other non-core pins, or a pad
+/// before `pin_access` has run, have none).
+pub(crate) fn iterm_ap_source(is_core: bool, no_preferred: bool) -> ApSource {
+    if !is_core && no_preferred { ApSource::Every } else { ApSource::Preferred }
 }
 
 /// An instance terminal's stored points `(x, y, routing level)` offset by the instance's location
@@ -3501,13 +3503,17 @@ mod first_index_by_name_tests {
 mod iterm_ap_source_tests {
     use super::*;
 
-    /// Upstream rule (`GlobalRouter::findPinAccessPointPositions`): `isCorePin()` picks the
-    /// preferred points; a non-core pin (block macro, pad) reads `getAccessPoints()` — every master
-    /// pin's points — whether or not preferred ones exist.
+    /// Upstream rule (`GlobalRouter::findPinAccessPointPositions`, since OpenROAD #12534): every
+    /// pin reads its preferred points first. A core pin keeps them even when it has none; a
+    /// non-core pin (pad, macro, any other non-core cell) falls back to every point only when it
+    /// has no preferred one. Before #12534 a non-core pin read every point even when it had
+    /// preferred ones, so a pad that `pin_access` gave edge points was routed to all its points.
     #[test]
-    fn a_core_pin_reads_its_preferred_points_and_a_non_core_pin_reads_every_point() {
-        assert_eq!(iterm_ap_source(true), ApSource::Preferred);
-        assert_eq!(iterm_ap_source(false), ApSource::Every);
+    fn a_pin_reads_its_preferred_points_and_only_a_non_core_pin_without_any_reads_every_point() {
+        assert_eq!(iterm_ap_source(true, false), ApSource::Preferred);
+        assert_eq!(iterm_ap_source(true, true), ApSource::Preferred, "a core pin keeps its (empty) preferred set");
+        assert_eq!(iterm_ap_source(false, false), ApSource::Preferred, "a pad or macro pin with edge points reads them");
+        assert_eq!(iterm_ap_source(false, true), ApSource::Every, "no preferred point: every point");
     }
 
     /// The stored point is relative to the instance location and already oriented: placing it is
