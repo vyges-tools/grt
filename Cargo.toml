@@ -51,7 +51,7 @@ vyges-stt = { git = "https://github.com/vyges-tools/stt.git", branch = "main", o
 vyges-events = { git = "https://github.com/vyges-tools/events", branch = "main", default-features = false }
 serde_json = { version = "1", optional = true }
 flate2 = { version = "1", optional = true }
-vyges-dpl = { git = "https://github.com/vyges-tools/dpl.git", branch = "main", optional = true }
+vyges-dpl = { git = "https://github.com/vyges-tools/dpl.git", branch = "repin-b6cfa691", optional = true }
 # The timer the router reads its net slacks from (a clock defined, no captured slacks).
 vyges-sta = { git = "https://github.com/vyges-tools/sta.git", branch = "repin-b6cfa691", optional = true }
 # The constraints reader `read_sdc` takes (the command line only).
