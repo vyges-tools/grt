@@ -58,6 +58,14 @@ pub fn stage(name: &str) -> vyges_events::stage::Stage {
     vyges_events::stage::stage_in(TOOL, name)
 }
 
+/// With the stage times on: what a pass of the congestion loop left, so a reader can tell a run that
+/// converges from one that does not.
+pub fn congestion(pass: i32, total: i32, worst: i32) {
+    if vyges_events::stage::stage_times_on() {
+        vyges_events::log(TOOL, Severity::Info, format!("congestion after iteration {pass}: {total} tracks over capacity, worst edge {worst}"));
+    }
+}
+
 /// Whether a grt group is on. Check once, outside a hot loop.
 pub fn on(group: &str) -> bool {
     debug_enabled(TOOL, group, 1)

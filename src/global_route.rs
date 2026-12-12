@@ -2220,6 +2220,9 @@ pub fn route_design_to(db: &mut Db, opts: &RouteOptions, stt: SteinerBuilder<'_>
         fn stage(&mut self, s: Stage<'_>, g2d: &crate::graph2d::Graph2d, g3: Option<&Graph3d>, st: &[NetState]) -> bool {
             self.lines.stage(&s);
             self.lines.write(self.log);
+            if let Stage::Loop(crate::congestion_loop::LoopEvent::After { iter, scan, .. }) = &s {
+                crate::dbg::congestion(*iter, scan.total_overflow, scan.max_overflow);
+            }
             match s {
                 Stage::B19(fin) => {
                     self.overflow = fin.overflow.total;
