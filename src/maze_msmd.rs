@@ -16,8 +16,8 @@ use crate::graph2d::NDR_DEFICIT_COST;
 use crate::brk_rsmt::{BrkGrid, NetState, RouteKind, RsmtNet, StTree};
 use crate::lroute::TreeNode;
 use crate::maze::{
-    netedge_order_dec, rewire_after_type2, route_one_edge, split_edge, update_route_type1, update_route_type2, EdgeContext, EdgeOutcome,
-    MazeEdge, MazeNode, RelaxInputs, SurgeryEdge,
+    netedge_order_dec, rewire_after_type2, route_one_edge_on, split_edge, update_route_type1, update_route_type2, EdgeContext, EdgeOutcome,
+    MazeEdge, MazeNode, MazeSearch, RelaxInputs, SurgeryEdge,
 };
 use crate::mazecost::CostParams;
 use crate::ripup::{order_trees_for_ripup, OrderTree};
@@ -150,6 +150,7 @@ pub fn maze_route_msmd_sequential(
         net_ids.to_vec()
     };
     let dims = (grid.g.est.x_grids as i32, grid.g.est.y_grids as i32);
+    let mut search = MazeSearch::new(dims.0 as usize + 1, dims.1 as usize + 1);
     for id in order {
         let net = &nets[id];
         let nn = net.ndr_net(id);
@@ -219,7 +220,7 @@ pub fn maze_route_msmd_sequential(
                     relax: &relax,
                     rip_up_says_reroute: true,
                 };
-                route_one_edge(dims.0 as usize + 1, &maze_nodes, &maze_edges, eid, &ctx)?
+                route_one_edge_on(&mut search, &maze_nodes, &maze_edges, eid, &ctx)?
             };
             let EdgeOutcome::Routed { path, corr_edge, .. } = outcome else {
                 return Err(format!("net {id} edge {eid}: the search did not route"));

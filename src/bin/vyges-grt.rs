@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 
 use serde_json::{json, Value};
-use vyges_grt::global_route::{add_layer_adjustment, route_design, RouteOptions};
+use vyges_grt::global_route::{add_layer_adjustment, route_design_to, RouteOptions};
 use vyges_opendb::Db;
 
 const USAGE: &str = "\
@@ -1797,11 +1797,10 @@ fn run(job: &Value) -> Result<Value, Fail> {
                     cugr_state = Some((r.init.cugr, g));
                     continue;
                 }
-                let res = route_design(&mut db, &opts, &stt, &flutes).map_err(|e| classify(e.to_string()))?;
+                let res = route_design_to(&mut db, &opts, &stt, &flutes, &mut log).map_err(|e| classify(e.to_string()))?;
                 // configFastRoute leaves FastRoute's member at 0 without a liberty library.
                 critical_nets.after_call(false, opts.liberty.is_some());
                 // The setup's lines (layers, tracks, blockages, pins, net degrees), where the command prints them.
-                (&mut log as &mut dyn vyges_grt::log::Sink).replay(res.log.clone());
                 gcell_grid = Some(res.gcell_grid);
                 used_cugr = Some(false);
                 // saveGuides replaces the guides of every net it routes; the others keep theirs.

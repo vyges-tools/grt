@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `run()`'s own log lines, read off its stage events: the congestion loop's (GRT-101 once, then
 //! GRT-102 per iteration), the via filling's (GRT-197 … GRT-199) and `reportRunMetrics`'
-//! (GRT-111 / GRT-112). Verbose only. They are
-//! collected while the run goes and written after it, in the order they were raised.
+//! (GRT-111 / GRT-112). Verbose only. The
+//! run's observer writes them after each stage event, so a pass is announced when it starts.
 
 use crate::congestion_loop::LoopEvent;
 use crate::log::Msg;

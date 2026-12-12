@@ -1908,14 +1908,25 @@ fn par_map<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> 
     slots.into_iter().map(|x| x.expect("every index claimed once")).collect()
 }
 
+/// `globalRoute`, its lines kept in the result ([`RouteResult::log`]).
 pub fn route_design(db: &mut Db, opts: &RouteOptions, stt: SteinerBuilder<'_>, flutes: crate::brk_rsmt::Flutes<'_>) -> Res<RouteResult> {
+    let mut log: Vec<crate::log::Msg> = Vec::new();
+    let mut res = route_design_to(db, opts, stt, flutes, &mut log)?;
+    res.log = log;
+    Ok(res)
+}
+
+/// `globalRoute`, each line handed to `log` as it is raised: a large design spends minutes in one
+/// pass of the congestion loop, and the pass's line is how a reader sees that it moves. The
+/// result's own `log` is empty.
+pub fn route_design_to(db: &mut Db, opts: &RouteOptions, stt: SteinerBuilder<'_>, flutes: crate::brk_rsmt::Flutes<'_>, log: &mut dyn crate::log::Sink) -> Res<RouteResult> {
     use crate::brk_rsmt::{CapLayer, Caps3D, NetState, RsmtNet};
     use crate::run::{fastroute_run, RunEnd, RunInputs, RunObserver, Stage};
     let started = std::time::Instant::now();
     let init_stage = crate::dbg::stage("initFastRoute");
     let t = setup_tech(db, opts)?;
-    let mut log = t.log.clone();
-    let adj = setup_adjust(db, &t, opts, &mut log)?;
+    log.replay(t.log.clone());
+    let adj = setup_adjust(db, &t, opts, log)?;
     let mut e = adj.edges;
     // initClockNets (findNets(true), at the head of net discovery): with a liberty library the
     // timer's clock nets are re-typed CLOCK — ⛔ IN the database, so the retype persists.
@@ -1926,8 +1937,8 @@ pub fn route_design(db: &mut Db, opts: &RouteOptions, stt: SteinerBuilder<'_>, f
             db.net_set_sig_type(net, "CLOCK")?;
         }
     }
-    crate::init::report_clock_nets(opts.verbose, clock_nets.len(), &mut log);
-    let (nets, already_wired) = setup_nets_counted(db, &t, &mut e, adj.has_macros_or_pads, opts, &mut log)?;
+    crate::init::report_clock_nets(opts.verbose, clock_nets.len(), log);
+    let (nets, already_wired) = setup_nets_counted(db, &t, &mut e, adj.has_macros_or_pads, opts, log)?;
     drop(init_stage);
     let (xg, yg) = (e.x_grid as usize, e.y_grid as usize);
     let layer_name = |l: usize| t.tech.routing_layers.iter().find(|r| r.routing_level == l as i32 + 1).map_or(String::new(), |r| r.name.clone());
@@ -1935,7 +1946,7 @@ pub fn route_design(db: &mut Db, opts: &RouteOptions, stt: SteinerBuilder<'_>, f
     // reportResources on the capacities as initFastRoute left them — both verbose only.
     if opts.verbose {
         let degrees: Vec<(usize, bool)> = nets.iter().map(|n| (n.net_pins.len(), true)).collect();
-        crate::netlist::report_net_degree(&degrees, true, &mut log);
+        crate::netlist::report_net_degree(&degrees, true, log);
         let edges = |v: &[crate::adjust::EdgeState], l: usize, horizontal: bool| -> Vec<(u16, u16)> {
             (0..yg).flat_map(|y| (0..xg).map(move |x| (x, y)))
                 .filter(|&(x, y)| if horizontal { x + 1 < xg } else { y + 1 < yg })
@@ -1952,7 +1963,7 @@ pub fn route_design(db: &mut Db, opts: &RouteOptions, stt: SteinerBuilder<'_>, f
         let layers: Vec<crate::driver::ResourceLayer<'_>> = per_layer.iter()
             .map(|(name, horizontal, h, v)| crate::driver::ResourceLayer { name, horizontal: *horizontal, h_edges: h, v_edges: v })
             .collect();
-        crate::driver::report_resources(&layers, &mut log);
+        crate::driver::report_resources(&layers, log);
     }
     // The router's grid, in run()'s layout (`[y * xg + x]` for both directions).
     let (mut red_h, mut red_v, mut cap_h, mut cap_v) = (vec![0u16; xg * yg], vec![0u16; xg * yg], vec![0u16; xg * yg], vec![0u16; xg * yg]);
@@ -2189,7 +2200,7 @@ pub fn route_design(db: &mut Db, opts: &RouteOptions, stt: SteinerBuilder<'_>, f
     // (`getPartialRoutes` → `getPlanarRoutes`): the first partial-slack call, else — a
     // resistance-aware run with none — `layerAssignment`'s `updateSlacks`, whose trees are those
     // after R15's `removeLoops` (B15).
-    struct Observer {
+    struct Observer<'a> {
         overflow: i32,
         cnp: f32,
         res_aware: bool,
@@ -2201,12 +2212,14 @@ pub fn route_design(db: &mut Db, opts: &RouteOptions, stt: SteinerBuilder<'_>, f
         g3: Option<Graph3d>,
         /// The 2D graph at R19, for the same reason: an incremental re-route starts from it.
         g2d: Option<crate::graph2d::Graph2d>,
-        /// run()'s own log lines, in order (written after it returns).
+        /// run()'s own log lines, written as its stages raise them.
         lines: crate::run_log::RunLines,
+        log: &'a mut dyn crate::log::Sink,
     }
-    impl RunObserver for Observer {
+    impl RunObserver for Observer<'_> {
         fn stage(&mut self, s: Stage<'_>, g2d: &crate::graph2d::Graph2d, g3: Option<&Graph3d>, st: &[NetState]) -> bool {
             self.lines.stage(&s);
+            self.lines.write(self.log);
             match s {
                 Stage::B19(fin) => {
                     self.overflow = fin.overflow.total;
@@ -2225,12 +2238,13 @@ pub fn route_design(db: &mut Db, opts: &RouteOptions, stt: SteinerBuilder<'_>, f
         }
     }
     let mut state = vec![NetState::default(); nets.len()];
-    let mut ov = Observer { overflow: 0, cnp: t.config.critical_nets_percentage, res_aware: opts.resistance_aware, snapshot: opts.keep_parasitics, trees: None, g3: None, g2d: None, lines: crate::run_log::RunLines::new(opts.verbose, opts.congestion_iterations, nets.iter().map(|n| n.name.clone()).collect()) };
+    let mut ov = Observer { overflow: 0, cnp: t.config.critical_nets_percentage, res_aware: opts.resistance_aware, snapshot: opts.keep_parasitics, trees: None, g3: None, g2d: None, lines: crate::run_log::RunLines::new(opts.verbose, opts.congestion_iterations, nets.iter().map(|n| n.name.clone()).collect()), log: &mut *log };
     let run = {
         let _s = crate::dbg::stage("FastRouteCore::run");
         fastroute_run(&inp, &mut state, &mut ov)
     };
-    ov.lines.write(&mut log);
+    // what the run left, without the observer's hold on the log
+    let Observer { overflow: seen_overflow, trees: seen_trees, g3: seen_g3, g2d: seen_g2d, .. } = ov;
     let routes = match run? {
         RunEnd::Routed(r) => r,
         RunEnd::Stopped => return Err("run() stopped".into()),
@@ -2241,7 +2255,7 @@ pub fn route_design(db: &mut Db, opts: &RouteOptions, stt: SteinerBuilder<'_>, f
     let mut parasitic_pins: std::collections::BTreeMap<String, Vec<crate::parasitics::PinGridLocation>> = std::collections::BTreeMap::new();
     let mut planar_routes: std::collections::BTreeMap<String, Vec<crate::parasitics::Segment>> = std::collections::BTreeMap::new();
     let mut snapshot_edges: std::collections::BTreeMap<String, Vec<SnapshotEdge>> = std::collections::BTreeMap::new();
-    if let Some(trees) = &ov.trees {
+    if let Some(trees) = &seen_trees {
         let rc = layer_rc(db);
         for &id in &net_ids {
             let n = &nets[id];
@@ -2318,7 +2332,7 @@ pub fn route_design(db: &mut Db, opts: &RouteOptions, stt: SteinerBuilder<'_>, f
     // computeWirelength over the routes, GRT-14; GRT-303 closes `globalRoute`.
     let finish_stage = crate::dbg::stage("finishGlobalRouting");
     if opts.verbose {
-        if let Some(g3) = &ov.g3 {
+        if let Some(g3) = &seen_g3 {
             let edges = |cap: &[u16], usage: &[u16], horizontal: bool| -> Vec<(u16, u16)> {
                 (0..yg).flat_map(|y| (0..xg).map(move |x| (x, y)))
                     .filter(|&(x, y)| if horizontal { x + 1 < xg } else { y + 1 < yg })
@@ -2331,18 +2345,18 @@ pub fn route_design(db: &mut Db, opts: &RouteOptions, stt: SteinerBuilder<'_>, f
             let layers: Vec<crate::finish::CongestionLayer<'_>> = per_layer.iter()
                 .map(|(name, h, v)| crate::finish::CongestionLayer { name, h_edges: h, v_edges: v })
                 .collect();
-            crate::finish::report_congestion(&layers, &mut log);
+            crate::finish::report_congestion(&layers, log);
         }
         let lengths: Vec<Vec<i32>> = by_name.values()
             .map(|r| r.iter().map(|g| (g.final_x - g.init_x).abs() + (g.final_y - g.init_y).abs()).collect())
             .collect();
-        crate::finish::compute_wirelength(&lengths, t.core.tile_size, db_units(db), true, &mut log);
-        crate::finish::report_routed_nets(by_name.len(), true, &mut log);
+        crate::finish::compute_wirelength(&lengths, t.core.tile_size, db_units(db), true, log);
+        crate::finish::report_routed_nets(by_name.len(), true, log);
         let secs = started.elapsed().as_secs();
-        (&mut log as &mut dyn crate::log::Sink).info("GRT", 303, format!("Global routing runtime = {:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60));
+        log.info("GRT", 303, format!("Global routing runtime = {:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60));
     }
     // X — saveGuides over the block's nets, in its order.
-    let total_overflow = ov.overflow;
+    let total_overflow = seen_overflow;
     let guide_is_congested = total_overflow > 0 && !opts.allow_congestion;
     let order = db.net_names();
     let at = first_index_by_name(nets.iter().map(|n| n.name.as_str()));
@@ -2377,8 +2391,8 @@ pub fn route_design(db: &mut Db, opts: &RouteOptions, stt: SteinerBuilder<'_>, f
         .map(|(k, n)| if soft(k) { RouterNet { edge_cost: 1, ..n.clone() } } else { n.clone() })
         .collect();
     let after = AfterRoute {
-        final_3d: ov.g3,
-        final_2d: ov.g2d,
+        final_3d: seen_g3,
+        final_2d: seen_g2d,
         final_state: state,
         red_h,
         red_v,
@@ -2410,7 +2424,7 @@ pub fn route_design(db: &mut Db, opts: &RouteOptions, stt: SteinerBuilder<'_>, f
         tile_size: t.core.tile_size,
     };
     let gcell_grid = ((t.core.area.x_min, t.core.x_grids, t.core.tile_size), (t.core.area.y_min, t.core.y_grids, t.core.tile_size));
-    Ok(RouteResult { guides, layer_names, total_overflow, guide_is_congested, routes: raw_routes, clock_nets, parasitics, routed_parasitics, parasitic_pins, planar_routes, snapshot_edges, log, already_wired, after, gcell_grid })
+    Ok(RouteResult { guides, layer_names, total_overflow, guide_is_congested, routes: raw_routes, clock_nets, parasitics, routed_parasitics, parasitic_pins, planar_routes, snapshot_edges, log: Vec::new(), already_wired, after, gcell_grid })
 }
 
 /// `VYGI|<tag>|…` — FastRoute's whole state in the format `grt-incr-trace.py` patches into

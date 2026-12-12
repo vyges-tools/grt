@@ -12,7 +12,7 @@
 
 use serde_json::Value;
 use vyges_grt::mazecost::CostParams;
-use vyges_grt::{route_one_edge, EdgeContext, EdgeOutcome, MazeEdge, MazeNode, RelaxInputs};
+use vyges_grt::{route_one_edge, route_one_edge_on, EdgeContext, EdgeOutcome, MazeEdge, MazeNode, MazeSearch, RelaxInputs};
 
 struct Case {
     design: String,
@@ -100,6 +100,9 @@ fn the_per_edge_sequence_produces_the_reference_path() {
     let all = cases();
     assert!(all.len() >= 300, "corpus too thin: {}", all.len());
     let (mut points, mut multi) = (0usize, 0usize);
+    let side = |f: &dyn Fn(&Case) -> i32| all.iter().map(f).max().expect("cases") as usize + 1;
+    let (w, h) = (side(&|c| c.grid.0), side(&|c| c.grid.1));
+    let mut shared = MazeSearch::new(w, h);
 
     for c in &all {
         let cell = |x: i32, y: i32, k: usize| -> i32 {
@@ -137,6 +140,9 @@ fn the_per_edge_sequence_produces_the_reference_path() {
             rip_up_says_reroute: true,
         };
 
+        // On tables every case before it has used: the same outcome, and nothing left behind.
+        let reused = route_one_edge_on(&mut shared, &c.nodes, &c.edges, c.edge_id, &ctx);
+        assert_eq!(reused, route_one_edge(c.x_range, &c.nodes, &c.edges, c.edge_id, &ctx));
         let got = route_one_edge(c.x_range, &c.nodes, &c.edges, c.edge_id, &ctx)
             .unwrap_or_else(|e| panic!("sequence failed on {}: {e}", c.design));
 

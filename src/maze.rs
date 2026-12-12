@@ -281,6 +281,11 @@ pub struct MazeSearch {
     pub hyper_h: Vec<bool>,
     pub hyper_v: Vec<bool>,
     pub heap: Vec<usize>,
+    /// The cells of the destination subtree.
+    is_dest: Vec<bool>,
+    /// The cells a search has changed, and the destination's: what [`MazeSearch::reset`] undoes.
+    reached: Vec<usize>,
+    dest: Vec<usize>,
 }
 
 impl MazeSearch {
@@ -297,7 +302,36 @@ impl MazeSearch {
             hyper_h: vec![false; n],
             hyper_v: vec![false; n],
             heap: Vec::new(),
+            is_dest: vec![false; n],
+            reached: Vec::new(),
+            dest: Vec::new(),
         }
+    }
+
+    /// As new, at the cost of the cells the last search reached. A pass searches once per
+    /// congested edge over one set of tables, as the reference does; making them anew for each
+    /// edge costs the whole grid, which on a large design is more than the search.
+    pub fn reset(&mut self) {
+        for i in self.reached.drain(..) {
+            self.dist[i] = BIG_INT;
+            (self.parent_x1[i], self.parent_y1[i]) = (-1, -1);
+            (self.parent_x3[i], self.parent_y3[i]) = (-1, -1);
+            self.hv[i] = false;
+            self.hyper_h[i] = false;
+            self.hyper_v[i] = false;
+        }
+        for i in self.dest.drain(..) {
+            self.is_dest[i] = false;
+        }
+        self.heap.clear();
+    }
+
+    /// Start the search from a cell of the source subtree.
+    pub fn seed(&mut self, x: i32, y: i32) {
+        let i = self.at(x, y);
+        self.dist[i] = 0.0;
+        self.reached.push(i);
+        self.heap.push(i);
     }
 
     pub fn at(&self, x: i32, y: i32) -> usize {
@@ -338,6 +372,7 @@ impl MazeSearch {
         }
 
         if adj_cost >= BIG_INT {
+            self.reached.push(adj);
             self.heap.push(adj);
             let last = self.heap.len() - 1;
             update_heap(&mut self.heap, last, &self.dist);
@@ -772,13 +807,14 @@ pub fn maze_search(
     (region_x1, region_x2, region_y1, region_y2): (i32, i32, i32, i32),
     inp: &RelaxInputs<'_>,
 ) -> Result<(i32, i32), String> {
-    let mut is_dest = vec![false; s.dist.len()];
     for &(x, y) in dest_seeds {
-        is_dest[s.at(x, y)] = true;
+        let i = s.at(x, y);
+        s.is_dest[i] = true;
+        s.dest.push(i);
     }
 
     let mut ind1 = *s.heap.first().ok_or("the source frontier is empty")?;
-    while !is_dest[ind1] {
+    while !s.is_dest[ind1] {
         let (cur_x, cur_y) = ((ind1 % s.width) as i32, (ind1 / s.width) as i32);
 
         // Where this cell was reached from; itself when it is a source.
@@ -1046,6 +1082,18 @@ pub fn route_one_edge(
     edge_id: usize,
     ctx: &EdgeContext<'_>,
 ) -> Result<EdgeOutcome, String> {
+    let mut state = MazeSearch::new(search_grid_width, ctx.grid_size.1 as usize + 1);
+    route_one_edge_on(&mut state, nodes, edges, edge_id, ctx)
+}
+
+/// [`route_one_edge`] on tables that already exist, whatever the last search left in them.
+pub fn route_one_edge_on(
+    state: &mut MazeSearch,
+    nodes: &[MazeNode],
+    edges: &[MazeEdge],
+    edge_id: usize,
+    ctx: &EdgeContext<'_>,
+) -> Result<EdgeOutcome, String> {
     let e = &edges[edge_id];
     let (n1, n2) = (e.n1, e.n2);
     let p1 = (nodes[n1].x, nodes[n1].y);
@@ -1066,16 +1114,14 @@ pub fn route_one_edge(
 
     // ⚠️ The distances start at "unreached" across the region, and the seeds are what the search
     // begins from — both of which the heap setup decided.
-    let mut state = MazeSearch::new(search_grid_width, (region.3 + 2) as usize);
+    state.reset();
     for &(x, y) in &heaps.src {
-        let i = state.at(x, y);
-        state.dist[i] = 0.0;
-        state.heap.push(i);
+        state.seed(x, y);
     }
 
-    let cross = maze_search(&mut state, &heaps.dest, region, ctx.relax)?;
+    let cross = maze_search(state, &heaps.dest, region, ctx.relax)?;
     Ok(EdgeOutcome::Routed {
-        path: backtrace(&state, cross),
+        path: backtrace(state, cross),
         region,
         src: heaps.src,
         dest: heaps.dest,
