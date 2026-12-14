@@ -43,7 +43,10 @@ JOB (JSON):
     { \"cmd\": \"global_route\", \"verbose\": b, \"allow_congestion\": b, \"grid_origin\": [x, y],
       \"skip_large_fanout\": n, \"congestion_iterations\": n, \"critical_nets_percentage\": f,
       \"resistance_aware\": b, \"res_aware_nets_percentage\": f, \"use_cugr\": b,
-      \"congestion_only\": b }  (congestion_only: GRT-0344 / GRT-0340 checked, the estimate refused)
+      \"congestion_only\": b, \"congestion_report_file\": \"..\", \"route_report_file\": \"..\" }
+      (congestion_only: GRT-0344 / GRT-0340 checked, the estimate refused;
+       congestion_report_file: the congested places, in the reference's report format;
+       route_report_file: JSON, with usage per layer, every congested place and its nets, each net's length)
       (use_cugr: CUGR — its model and every stage written to the file $VYGC_OUT names, or with
        VYGES_DEBUG=grt:vy_cugr_trace=1 to VYGES_DEBUG_DIR/grt/cugr.vygc)
     { \"cmd\": \"create_clock\", \"ports\": [..], \"name\": s, \"period\": f, \"waveform\": [r, f] }  (user units: the slacks are timed)
@@ -207,8 +210,96 @@ fn files_written(job: &Value, only: Option<&str>) -> Vec<String> {
             let c = st["cmd"].as_str().unwrap_or_default();
             PRODUCING.contains(&c) && only.is_none_or(|o| o == c)
         })
-        .filter_map(|st| st["path"].as_str().map(str::to_string))
+        .flat_map(|st| ["congestion_report_file", "route_report_file", "path"].into_iter().filter_map(|k| st[k].as_str().map(str::to_string)))
         .collect()
+}
+
+/// The fields a `global_route` step may carry. Any other is an error: a misspelt or unsupported
+/// option that is dropped in silence reads as one that was honoured.
+const GLOBAL_ROUTE_FIELDS: &[&str] = &[
+    "cmd", "verbose", "allow_congestion", "grid_origin", "skip_large_fanout", "congestion_iterations", "critical_nets_percentage",
+    "resistance_aware", "res_aware_nets_percentage", "use_cugr", "incremental", "incr_trace", "congestion_report_file", "route_report_file", "congestion_only",
+];
+
+/// What `global_route` reports on congestion: the summary for the report, and the two files a step
+/// may ask for — the reference's marker report, and the same places with every layer and net as JSON.
+fn route_report(db: &Db, res: &vyges_grt::global_route::RouteResult, step: &Value) -> Result<Value, Fail> {
+    use vyges_grt::congestion as cg;
+    let a = &res.after;
+    let ((x0, xg, tile), (y0, yg, _)) = res.gcell_grid;
+    let dbu = f64::from(db.dbu_per_micron());
+    let um = |v: i32| f64::from(v) / dbu;
+    let mut layers = Vec::new();
+    if let Some(g) = &a.final_3d {
+        let (xs, ys) = (xg as usize, yg as usize);
+        for l in 0..g.num_layers {
+            // (tracks, used, over, largest) over the edges that exist in each direction.
+            let mut t = (0i64, 0i64, 0i64, 0i64);
+            for y in 0..ys {
+                for x in 0..xs {
+                    let at = y * xs + x;
+                    for (there, cap, used) in [(x + 1 < xs, g.h_cap[l][at], g.h_usage[l][at]), (y + 1 < ys, g.v_cap[l][at], g.v_usage[l][at])] {
+                        if there {
+                            let over = (i64::from(used) - i64::from(cap)).max(0);
+                            t = (t.0 + i64::from(cap), t.1 + i64::from(used), t.2 + over, t.3.max(over));
+                        }
+                    }
+                }
+            }
+            let name = res.layer_names.get(&(l as i32 + 1)).cloned().unwrap_or_else(|| format!("level {}", l + 1));
+            layers.push(json!({ "layer": name, "resource": t.0, "demand": t.1, "overflow": t.2, "max_overflow": t.3 }));
+        }
+    }
+    let (h, v) = a.final_2d.as_ref().map(|g| cg::congested_cells(g, xg as usize, yg as usize)).unwrap_or_default();
+    let over: i64 = h.iter().chain(&v).map(|c| i64::from(c.3 - c.2)).sum();
+    let lengths: Vec<(&str, i32)> = a
+        .net_routes
+        .iter()
+        .map(|n| {
+            let seg: Vec<i32> = n.segments.iter().map(|g| (g.final_x - g.init_x).abs() + (g.final_y - g.init_y).abs()).collect();
+            (n.name.as_str(), vyges_grt::finish::compute_net_wirelength(&seg, tile))
+        })
+        .collect();
+    let total: i64 = lengths.iter().map(|l| i64::from(l.1)).sum();
+    let mut summary = json!({ "places": h.len() + v.len(), "overflow_2d": over, "layers": layers, "wirelength_um": (total as f64 / dbu).floor() });
+    let (tr, full) = (step["congestion_report_file"].as_str(), step["route_report_file"].as_str());
+    if tr.is_none() && full.is_none() {
+        return Ok(summary);
+    }
+    let edges: Vec<Vec<Vec<(i32, i32)>>> = a
+        .final_state
+        .iter()
+        .map(|s| s.tree3d.iter().flat_map(|t| &t.edges).filter(|e| e.len > 0).map(|e| e.grids.iter().take(e.routelen as usize + 1).map(|p| (i32::from(p.x), i32::from(p.y))).collect()).collect())
+        .collect();
+    let mut nets = Vec::new();
+    for (k, n) in a.router_nets.iter().enumerate() {
+        if let Some(e) = edges.get(k).filter(|e| !e.is_empty()) {
+            nets.push(cg::CrossingNet { name: &n.name, id: db.net_id(&n.name).map_err(err)?, edges: e });
+        }
+    }
+    let grid_max = (a.jumper_grid.grid.area.x_max, a.jumper_grid.grid.area.y_max);
+    let (mh, mv) = cg::congestion_markers(&h, &v, &nets, tile, (x0, y0));
+    if let Some(path) = tr {
+        std::fs::write(path, cg::congestion_report(&mh, &mv, tile, grid_max, dbu)).map_err(at(path))?;
+    }
+    if let Some(path) = full {
+        let mut places: Vec<(i32, Value)> = Vec::new();
+        for (dir, list) in [("horizontal", &mh), ("vertical", &mv)] {
+            for m in list {
+                let b = cg::marker_box(m, tile, grid_max);
+                let box_um = [um(b.x_min), um(b.y_min), um(b.x_max), um(b.y_max)];
+                places.push((m.capacity - m.usage, json!({ "direction": dir, "box_um": box_um, "capacity": m.capacity, "usage": m.usage, "overflow": m.usage - m.capacity, "nets": m.sources })));
+            }
+        }
+        // Worst first; equal ones keep the marker order.
+        places.sort_by_key(|p| p.0);
+        let list: Vec<Value> = places.into_iter().map(|p| p.1).collect();
+        let nets: Vec<Value> = lengths.iter().map(|&(n, l)| json!({ "net": n, "length_um": um(l), "clock": res.clock_nets.iter().any(|c| c.as_str() == n) })).collect();
+        let doc = json!({ "schema": "vyges-grt-route-report/1.0", "summary": summary, "places": list, "nets": nets });
+        std::fs::write(path, serde_json::to_string(&doc).map_err(err)?).map_err(at(path))?;
+        summary["route_report_file"] = json!(path);
+    }
+    Ok(summary)
 }
 
 fn produced_anything(job: &Value) -> bool {
@@ -1649,6 +1740,13 @@ fn run(job: &Value) -> Result<Value, Fail> {
                 opts.nets_to_route = Some(pats.iter().flat_map(|p| names.iter().filter(|n| glob(p, n)).cloned().collect::<Vec<_>>()).collect());
             }
             "global_route" => {
+                if let Some(k) = step.as_object().and_then(|o| o.keys().find(|k| !GLOBAL_ROUTE_FIELDS.contains(&k.as_str()))) {
+                    return Err(err(format!("global_route: unknown field {k}")));
+                }
+                let reports = ["congestion_report_file", "route_report_file"].iter().any(|k| step[*k].is_string());
+                if reports && (step["use_cugr"].as_bool() == Some(true) || step["incremental"].is_string()) {
+                    return Err(Fail::Refused("a congestion report of a CUGR or incremental run is not modelled".into()));
+                }
                 // The estimator's RC as the script left it (CUGR's initLayerRC reads it).
                 opts.est_rc = Some(vyges_grt::global_route::EstRc(est_rc.clone()));
                 if cugr_ignores_fastroute_flags(step) {
@@ -1813,7 +1911,7 @@ fn run(job: &Value) -> Result<Value, Fail> {
                     let named = ng.guides.iter().map(|g| (g.box_.x_min, g.box_.y_min, g.box_.x_max, g.box_.y_max, res.layer_names[&g.layer].clone())).collect();
                     put_guides(&mut db_guides, &mut guides, &mut guide_eco, &ng.net, ng.guides.clone(), named);
                 }
-                calls.push(json!({ "nets": res.guides.len(), "already_wired": res.already_wired, "total_overflow": res.total_overflow, "congested": res.guide_is_congested, "clock_nets": res.clock_nets }));
+                calls.push(json!({ "nets": res.guides.len(), "already_wired": res.already_wired, "total_overflow": res.total_overflow, "congested": res.total_overflow > 0, "clock_nets": res.clock_nets, "congestion": route_report(&db, &res, step)? }));
                 after = Some((res.after.clone(), res.total_overflow));
                 routed_by_cugr = false;
                 // finishGlobalRouting, after saveGuides: GRT-115 with -allow_congestion. (GRT-704's

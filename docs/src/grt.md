@@ -50,9 +50,20 @@ second `global_route` runs on the design the first one left. The full step list 
 The report is JSON:
 
 ```json
-{"status":"routed","global_route":[{"nets":2,"already_wired":0,"total_overflow":0,"congested":false,"clock_nets":[]}],
+{"status":"routed","global_route":[{"nets":2,"already_wired":0,"total_overflow":0,"congested":false,"clock_nets":[],
+  "congestion":{"places":0,"overflow_2d":0,"wirelength_um":58,"layers":[{"layer":"met1","resource":96,"demand":4,"overflow":0,"max_overflow":0}]}}],
  "files_written":["route.guide"],"guides_written":["route.guide"],"log":[]}
 ```
+
+`congested` says whether any overflow is left, with or without `allow_congestion`. To see where, name a file in the
+`global_route` step:
+
+- `"route_report_file": "route.json"`: usage per layer, every congested place (box in microns, capacity, usage and the
+  nets crossing it, worst first) and the routed length of every net, clocks marked.
+- `"congestion_report_file": "congestion.rpt"`: the same places in the reference router's text format, which stops at
+  10,000 per direction. With no congestion the file is empty.
+
+A field `global_route` does not know is an error.
 
 ## Status and exit codes
 

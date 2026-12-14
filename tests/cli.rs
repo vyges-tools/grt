@@ -408,3 +408,74 @@ fn the_parasitics_are_estimated_only_when_a_step_reads_them() {
     assert!(par.lines().any(|l| l.contains("|res|") || l.contains("|node|")), "no networks written:\n{par}");
     assert!(vyges_grt::global_route::RouteOptions::new().keep_parasitics, "library callers keep them by default");
 }
+
+/// tiny.def with its cells far apart on a wide die: its nets cross many gcells.
+fn spread_def(name: &str) -> PathBuf {
+    let def = std::fs::read_to_string(data("tiny.def")).unwrap()
+        .replace("DIEAREA ( 0 0 ) ( 4000 2400 )", "DIEAREA ( 0 0 ) ( 80000 80000 )")
+        .replace("DO 12 STEP 200", "DO 400 STEP 200").replace("DO 20 STEP 200 LAYER", "DO 400 STEP 200 LAYER")
+        .replace("( 2400 0 ) N", "( 60000 48000 ) N");
+    let path = tmp(name);
+    std::fs::write(&path, def).unwrap();
+    path
+}
+
+/// A route that ends congested says so, with or without `allow_congestion`, and names the places:
+/// the one horizontal layer has no track left, and a net has to run along it.
+#[test]
+fn a_congested_route_says_so_and_names_its_places() {
+    let (rpt, full) = (tmp("cong.rpt"), tmp("route-report.json"));
+    let (o, r) = route(
+        "congested",
+        serde_json::json!({
+            "lefs": [data("tiny.lef")], "def": spread_def("cong.def"),
+            "steps": [
+                { "cmd": "set_routing_layers", "signal": ["M1", "M2"] },
+                { "cmd": "layer_adjustment", "layers": ["M1", "M1"], "value": 1.0 },
+                { "cmd": "global_route", "allow_congestion": true, "congestion_report_file": rpt, "route_report_file": full }
+            ]
+        }),
+        &[],
+    );
+    assert_eq!(o.status.code(), Some(0), "{r}");
+    let call = &r["global_route"][0];
+    assert!(call["total_overflow"].as_i64().unwrap() > 0, "{r}");
+    assert_eq!(call["congested"], true);
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&full).unwrap()).unwrap();
+    let places = doc["places"].as_array().unwrap();
+    assert!(!places.is_empty());
+    assert_eq!(places.len() as i64, call["congestion"]["places"].as_i64().unwrap());
+    let over: i64 = places.iter().map(|p| p["overflow"].as_i64().unwrap()).sum();
+    assert_eq!(over, call["congestion"]["overflow_2d"].as_i64().unwrap());
+    assert!(places.iter().all(|p| !p["nets"].as_array().unwrap().is_empty()), "a congested place has a net crossing it");
+    assert_eq!(std::fs::read_to_string(&rpt).unwrap().matches("violation type: ").count(), places.len());
+    // Both files are named among the ones the run wrote.
+    assert_eq!(r["files_written"], serde_json::json!([rpt, full]));
+}
+
+/// An uncongested route leaves an EMPTY marker report, over whatever an earlier run left there.
+#[test]
+fn an_uncongested_route_empties_the_congestion_report() {
+    let rpt = tmp("clean.rpt");
+    std::fs::write(&rpt, "stale").unwrap();
+    let (_, r) = route(
+        "uncongested",
+        serde_json::json!({ "lefs": [data("tiny.lef")], "def": spread_def("clean.def"), "steps": [{ "cmd": "set_routing_layers", "signal": ["M1", "M2"] }, { "cmd": "global_route", "congestion_report_file": rpt }] }),
+        &[],
+    );
+    assert_eq!(r["global_route"][0]["congested"], false, "{r}");
+    assert!(r["global_route"][0]["congestion"]["wirelength_um"].as_f64().unwrap() > 50.0, "{r}");
+    assert_eq!(std::fs::read_to_string(&rpt).unwrap(), "");
+}
+
+/// A field the step does not know is an error: dropped in silence it would read as honoured.
+#[test]
+fn an_unknown_global_route_field_is_an_error() {
+    let (o, r) = route(
+        "unknown-field",
+        serde_json::json!({ "lefs": [data("tiny.lef")], "def": data("tiny.def"), "steps": [{ "cmd": "global_route", "congestion_report": "x" }] }),
+        &[],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(r["reason"].as_str().unwrap().contains("unknown field congestion_report"), "{r}");
+}

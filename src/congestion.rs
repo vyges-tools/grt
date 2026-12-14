@@ -227,3 +227,61 @@ pub fn congestion_markers(
     utl_shuffle(&mut v, &mut g);
     (h, v)
 }
+
+/// Every overflowing cell of the routed 2D graph, horizontal then vertical, in `getCongestionGrid`'s
+/// scan order — the whole grid, not the used sets.
+pub fn congested_cells(g: &crate::graph2d::Graph2d, x_grid: usize, y_grid: usize) -> (Vec<CongestedCell>, Vec<CongestedCell>) {
+    let (mut h, mut v) = (Vec::new(), Vec::new());
+    for i in 0..y_grid {
+        for j in 0..x_grid.saturating_sub(1) {
+            let (cap, usage) = (i32::from(g.cap_h[i * x_grid + j]), i32::from(g.est.usage_h(j, i)));
+            if usage > cap {
+                h.push((j as i32, i as i32, cap, usage));
+            }
+        }
+    }
+    for i in 0..y_grid.saturating_sub(1) {
+        for j in 0..x_grid {
+            let (cap, usage) = (i32::from(g.cap_v[i * x_grid + j]), i32::from(g.est.usage_v(j, i)));
+            if usage > cap {
+                v.push((j as i32, i as i32, cap, usage));
+            }
+        }
+    }
+    (h, v)
+}
+
+/// `globalRoutingToBox` of one marker's cell: the tile around its centre, stretched to the grid's
+/// upper edge when less than one tile is left there.
+pub fn marker_box(m: &CongestionMarker, tile: i32, grid_max: (i32, i32)) -> crate::Rect {
+    let stretch = |hi: i32, max: i32| if (max - hi) / tile < 1 { max } else { hi };
+    crate::Rect { x_min: m.x - tile / 2, y_min: m.y - tile / 2, x_max: stretch(m.x + tile / 2, grid_max.0), y_max: stretch(m.y + tile / 2, grid_max.1) }
+}
+
+/// The database keeps at most this many markers per category (`_dbMarkerCategory::max_markers_`);
+/// the reference's report file therefore stops there, silently.
+pub const MAX_MARKERS: usize = 10_000;
+
+/// The congestion report file (`dbMarkerCategory::writeTR`): horizontal places, then vertical, at
+/// most [`MAX_MARKERS`] each. With nothing congested it is empty, so an earlier run's file never
+/// stands for this one.
+pub fn congestion_report(h: &[CongestionMarker], v: &[CongestionMarker], tile: i32, grid_max: (i32, i32), dbu: f64) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (kind, list) in [("Horizontal", h), ("Vertical", v)] {
+        for m in list.iter().take(MAX_MARKERS) {
+            let b = marker_box(m, tile, grid_max);
+            let _ = write!(out, "violation type: {kind} congestion\n\tsrcs:");
+            for s in &m.sources {
+                let _ = write!(out, " net:{s}");
+            }
+            let u = |x: i32| f64::from(x) / dbu;
+            let _ = writeln!(
+                out,
+                "\n\tcomment: capacity:{} usage:{} congestion:{}\n\tbbox = ({:.4}, {:.4}) - ({:.4}, {:.4}) on Layer -",
+                m.capacity, m.usage, m.usage - m.capacity, u(b.x_min), u(b.y_min), u(b.x_max), u(b.y_max)
+            );
+        }
+    }
+    out
+}
