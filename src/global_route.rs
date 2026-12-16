@@ -1073,6 +1073,8 @@ pub struct AfterRoute {
     /// FastRoute ids whose net was destroyed (`removeNet` → `deleteNet` nulls the slot; an id is
     /// never given again — a net re-created under the same name takes a new one).
     pub dead: std::collections::BTreeSet<usize>,
+    /// The FastRoute id of each live net by name (`db_net_id_map_`): `router_nets` less `dead`.
+    pub live: LiveIds,
     /// Nets GlobalRouter holds (`db_net_map_`) that FastRoute has no id for — made by `addNet`
     /// during a repair, or left with fewer than two pins — with their pins as the last
     /// `updateNetPins` left them (`addNet`'s runs before any terminal is connected: none).
@@ -1260,7 +1262,34 @@ fn save_net_guides(a: &mut AfterRoute, net: &str) -> Res<()> {
 
 /// A net's FastRoute id, the live one (a destroyed net's id is dead).
 pub fn live_id(a: &AfterRoute, net: &str) -> Option<usize> {
-    a.router_nets.iter().enumerate().find(|(k, n)| n.name == net && !a.dead.contains(k)).map(|(k, _)| k)
+    a.live.get(net)
+}
+
+/// `FastRouteCore::db_net_id_map_` by name. It must be a map: a repair asks for every net at every
+/// step, so a scan of the net list makes each step quadratic in the nets.
+#[derive(Clone, Debug, Default)]
+pub struct LiveIds(std::collections::HashMap<String, usize>);
+
+impl LiveIds {
+    /// The nets of a first route, by position; of two under one name the first.
+    pub fn new<'a>(names: impl Iterator<Item = &'a str>) -> LiveIds {
+        let mut ids = LiveIds::default();
+        for (k, name) in names.enumerate() {
+            ids.0.entry(name.to_string()).or_insert(k);
+        }
+        ids
+    }
+    pub fn get(&self, net: &str) -> Option<usize> {
+        self.0.get(net).copied()
+    }
+    /// `addNet`: a net's new id; one destroyed before under the same name had another.
+    fn add(&mut self, net: &str, id: usize) {
+        self.0.insert(net.to_string(), id);
+    }
+    /// `deleteNet`.
+    fn remove(&mut self, net: &str) {
+        self.0.remove(net);
+    }
 }
 
 /// The database id of each net by its FastRoute id, `0` for a destroyed one, which is not looked up:
@@ -1336,6 +1365,7 @@ pub fn remove_net(a: &mut AfterRoute, net: &str) -> Res<()> {
         a.final_state[id].tree = None;
         a.merged.remove(net);
         a.dead.insert(id);
+        a.live.remove(net);
         a.net_routes.retain(|r| r.name != net);
         return Ok(());
     }
@@ -1346,6 +1376,7 @@ pub fn remove_net(a: &mut AfterRoute, net: &str) -> Res<()> {
         clear_net_route(a, id);
     }
     a.dead.insert(id);
+    a.live.remove(net);
     a.net_routes.retain(|r| r.name != net);
     Ok(())
 }
@@ -2411,6 +2442,7 @@ pub fn route_design_to(db: &mut Db, opts: &RouteOptions, stt: SteinerBuilder<'_>
         red_v,
         caps,
         edges_3d: (e.h3.clone(), e.v3.clone()),
+        live: LiveIds::new(nets.iter().map(|n| n.name.as_str())),
         router_nets,
         net_ids,
         h_capacity: t.capacities.h_capacity,
@@ -2742,6 +2774,7 @@ pub fn restore_for_repair(db: &mut Db, opts: &RouteOptions) -> Res<AfterRoute> {
         red_v,
         caps,
         edges_3d: (e.h3.clone(), e.v3.clone()),
+        live: LiveIds::new(nets.iter().map(|n| n.name.as_str())),
         router_nets: nets,
         net_ids,
         h_capacity: t.capacities.h_capacity,
@@ -2957,6 +2990,7 @@ fn update_dirty_nets(a: &mut AfterRoute, fresh: &std::collections::BTreeMap<Stri
             };
             let id = a.router_nets.len();
             a.router_nets.push(n.clone());
+            a.live.add(name, id);
             a.final_state.push(crate::brk_rsmt::NetState::default());
             a.layer_edge_cost.insert(name.clone(), all_layer_edge_costs(n, a.caps.layers.len()));
             let pins = n.net_pins.iter().map(|p| crate::Pin { connection_layer: p.connection_layer, on_grid_x: p.on_grid.0, on_grid_y: p.on_grid.1 }).collect();
@@ -3107,6 +3141,7 @@ fn load_routing_from_db_guides(a: &mut AfterRoute, fresh: &std::collections::BTr
             a.final_state.push(crate::brk_rsmt::NetState::default());
             a.layer_edge_cost.insert(name.to_string(), all_layer_edge_costs(&n, a.caps.layers.len()));
             a.held_unrouted.remove(name);
+            a.live.add(name, a.router_nets.len() - 1);
             a.router_nets.len() - 1
         }
     };
@@ -3601,5 +3636,21 @@ mod destroyed_net_ids_tests {
         let ask = |k: usize| if k == 1 { Err("no net named b") } else { Ok(10 + k as u32) };
         assert_eq!(super::ids_of_live(3, &dead, ask), Ok(vec![10, 0, 12]));
         assert!(super::ids_of_live(3, &Default::default(), ask).is_err(), "a live net the database lacks is still an error");
+    }
+}
+
+#[cfg(test)]
+mod live_ids_tests {
+    use super::LiveIds;
+    /// Rule (`db_net_id_map_`): a destroyed net's id is never given again, and a net made later
+    /// under its name takes a new one, which is then the only one the name answers to.
+    #[test]
+    fn a_name_answers_with_its_live_id_only() {
+        let mut ids = LiveIds::new(["a", "b", "a"].into_iter());
+        assert_eq!((ids.get("a"), ids.get("b"), ids.get("c")), (Some(0), Some(1), None));
+        ids.remove("b");
+        assert_eq!(ids.get("b"), None);
+        ids.add("b", 3);
+        assert_eq!(ids.get("b"), Some(3));
     }
 }
