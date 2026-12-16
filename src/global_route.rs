@@ -848,7 +848,13 @@ fn first_index_by_name<'a>(names: impl IntoIterator<Item = &'a str>) -> std::col
 pub(crate) fn find_nets_list<'a>(all: &'a [NetFacts], nets_to_route: Option<&[String]>) -> Res<Vec<&'a NetFacts>> {
     match nets_to_route {
         None | Some([]) => Ok(all.iter().collect()),
-        Some(names) => names.iter().map(|n| all.iter().find(|f| &f.name == n).ok_or_else(|| format!("net {n} not found").into())).collect(),
+        Some(names) => {
+            let mut at = std::collections::HashMap::new();
+            for f in all {
+                at.entry(f.name.as_str()).or_insert(f);
+            }
+            names.iter().map(|n| at.get(n.as_str()).copied().ok_or_else(|| format!("net {n} not found").into())).collect()
+        }
     }
 }
 
@@ -860,7 +866,13 @@ pub fn setup_nets_counted(db: &Db, t: &TechSetup, e: &mut RouterEdges, has_macro
     let die = t.core.area;
     // findNets — initClockNets: with a liberty library the timer retypes its clock network's nets
     // to CLOCK; ⛔ with no clock defined (the only case the caller lets through) it finds none.
-    let all = read_nets(db);
+    let all = match opts.nets_to_route.as_deref() {
+        None | Some([]) => read_nets(db),
+        Some(names) => {
+            let want: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+            crate::read::read_nets_where(db, |n| want.contains(n))
+        }
+    };
     let db_nets = find_nets_list(&all, opts.nets_to_route.as_deref())?;
     let candidates: Vec<NetCandidate> = db_nets
         .iter()
@@ -2884,7 +2896,7 @@ pub fn update_dirty_routes_fast_route_logged(db: &mut Db, opts: &RouteOptions, a
         return Ok(Vec::new());
     }
     // clearNetsToRoute, then updateDirtyNets.
-    let fresh = update_net_pins(db, opts, a)?;
+    let fresh = update_net_pins(db, opts, a, dirty)?;
     let dirty_nets = update_dirty_nets(a, &fresh, dirty, db.block_get_min_routing_layer())?;
     if opts.verbose {
         log.info("GRT", 9, format!("rerouting {} nets.", dirty_nets.len()));
@@ -2919,8 +2931,21 @@ pub fn update_dirty_routes_fast_route_logged(db: &mut Db, opts: &RouteOptions, a
 /// layer ranges), by name — only the nets FastRoute would route (two pins or more, unwired); a held
 /// net missing here has fewer than two pins. ⚠️ Recomputed whole — the database has moved under it
 /// — and checked: every such net is one the router holds (the first run's, or one `addNet` made).
-fn update_net_pins(db: &mut Db, opts: &RouteOptions, a: &AfterRoute) -> Res<std::collections::BTreeMap<String, RouterNet>> {
-    let fresh = fresh_net_pins(db, opts)?;
+///
+/// Only the nets the caller asks about are read: the dirty ones, and any the router does not hold (the
+/// check). Every net's, each time, was a third of a long timing repair.
+fn update_net_pins(db: &mut Db, opts: &RouteOptions, a: &AfterRoute, dirty: &[String]) -> Res<std::collections::BTreeMap<String, RouterNet>> {
+    let dirty: std::collections::HashSet<&str> = dirty.iter().map(String::as_str).collect();
+    let asked: Option<std::collections::HashSet<&String>> = opts.nets_to_route.as_ref().filter(|v| !v.is_empty()).map(|v| v.iter().collect());
+    let routable = |db: &Db, n: &str| {
+        let sig = db.net_sigtype(n);
+        crate::init::is_routable(sig == "POWER" || sig == "GROUND", db.net_is_special(n), db.num_net_get_s_wires(n) > 0, db.net_is_connected_by_abutment(n))
+    };
+    let names: Vec<String> = db.net_names().into_iter().filter(|n| (dirty.contains(n.as_str()) || !holds(a, n) && routable(db, n)) && asked.as_ref().is_none_or(|s| s.contains(n))).collect();
+    if names.is_empty() {
+        return Ok(Default::default()); // an empty `nets_to_route` would ask for every net
+    }
+    let fresh = fresh_net_pins(db, &RouteOptions { nets_to_route: Some(names), ..opts.clone() })?;
     if let Some(n) = fresh.keys().find(|n| !holds(a, n)) {
         return Err(format!("net {n}: routable now, and not one the router holds — not modelled").into());
     }

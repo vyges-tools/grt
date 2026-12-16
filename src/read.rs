@@ -252,8 +252,14 @@ impl NetFacts {
 
 /// `dbBlock::getNets()`, in the block's order.
 pub fn read_nets(db: &Db) -> Vec<NetFacts> {
+    read_nets_where(db, |_| true)
+}
+
+/// [`read_nets`], of the nets whose name `keep` takes.
+pub fn read_nets_where(db: &Db, keep: impl Fn(&str) -> bool) -> Vec<NetFacts> {
     db.net_names()
         .into_iter()
+        .filter(|n| keep(n))
         .map(|name| NetFacts {
             sig_type: db.net_sigtype(&name),
             is_special: db.net_is_special(&name),
