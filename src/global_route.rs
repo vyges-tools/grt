@@ -1263,6 +1263,12 @@ pub fn live_id(a: &AfterRoute, net: &str) -> Option<usize> {
     a.router_nets.iter().enumerate().find(|(k, n)| n.name == net && !a.dead.contains(k)).map(|(k, _)| k)
 }
 
+/// The database id of each net by its FastRoute id, `0` for a destroyed one, which is not looked up:
+/// the database no longer has it, or has another net under its name.
+fn ids_of_live<E>(nets: usize, dead: &std::collections::BTreeSet<usize>, id: impl Fn(usize) -> Result<u32, E>) -> Result<Vec<u32>, E> {
+    (0..nets).map(|k| if dead.contains(&k) { Ok(0) } else { id(k) }).collect()
+}
+
 /// Whether GlobalRouter holds the net (`db_net_map_`): `addDirtyNet` marks only such a net.
 pub fn holds(a: &AfterRoute, net: &str) -> bool {
     live_id(a, net).is_some() || a.held_unrouted.contains_key(net)
@@ -3245,7 +3251,10 @@ fn find_routing(db: &Db, opts: &RouteOptions, a: &mut AfterRoute, dirty_nets: &[
     let stt_net = |id: usize| stt(&pins[id].0, &pins[id].1, nets[id].root, steiner_alpha(opts, &nets[id], hpwl.get(id).copied().flatten()));
     let layer_dir = a.layer_dir.clone();
     let db_id: Vec<u32> = (0..nets.len() as u32).collect();
-    let net_db_ids: Vec<u32> = nets.iter().map(|n| db.net_id(&n.name)).collect::<Result<_, _>>()?;
+    // A destroyed net keeps its place in `nets` (the ids are positions) and has no database id any
+    // more. The ids only order the nets on a non-default rule that miss tracks on an edge. ⚠️ Such a
+    // net merged away can leave its record there and would sort first; a repair merges no clock net.
+    let net_db_ids = ids_of_live(nets.len(), &a.dead, |k| db.net_id(&nets[k].name))?;
     let (g2, g3) = (a.final_2d.clone().ok_or("no 2D graph to resume")?, a.final_3d.clone().ok_or("no 3D graph to resume")?);
     let net_ids = a.net_ids.clone();
     let inp = RunInputs {
@@ -3579,5 +3588,18 @@ mod two_widths_halo_tests {
         assert_eq!(f(100, &[vec![64, 80], vec![80, 240]]), 240);
         assert_eq!(f(300, &[vec![64, 80], vec![80, 240]]), 300);
         assert_eq!(f(100, &[vec![64, 900], vec![80, 120]]), 120, "not the table's largest");
+    }
+}
+
+#[cfg(test)]
+mod destroyed_net_ids_tests {
+    /// Rule (`GlobalRouter::removeNet`): a destroyed net leaves the router, so a later incremental
+    /// route must not ask the database for it. Here asking for one fails, as the database does.
+    #[test]
+    fn a_destroyed_net_is_not_looked_up() {
+        let dead = std::collections::BTreeSet::from([1]);
+        let ask = |k: usize| if k == 1 { Err("no net named b") } else { Ok(10 + k as u32) };
+        assert_eq!(super::ids_of_live(3, &dead, ask), Ok(vec![10, 0, 12]));
+        assert!(super::ids_of_live(3, &Default::default(), ask).is_err(), "a live net the database lacks is still an error");
     }
 }
