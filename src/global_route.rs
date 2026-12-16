@@ -472,8 +472,8 @@ pub struct Adjusted {
 }
 
 /// `findLayerExtensions`: per routing level in range, the largest of the layer's spacing at the
-/// largest width and parallel run, its V5.4 spacings and (refused: not bound) its two-widths
-/// table's last entry — the halo a macro obstruction is widened by.
+/// largest width and parallel run, its V5.4 spacings and its two-widths table's last entry — the
+/// halo a macro obstruction is widened by.
 fn find_layer_extensions(db: &Db, t: &TechSetup) -> Res<Vec<i32>> {
     let mut ext = vec![0; t.routing_layers.len() + 1];
     for (level, l) in &t.routing_layers {
@@ -484,12 +484,16 @@ fn find_layer_extensions(db: &Db, t: &TechSetup) -> Res<Vec<i32>> {
         for (s, _) in db.layer_v54_spacing_rules(&l.name)? {
             spacing = spacing.max(s as i32);
         }
-        if db.layer_has_two_widths_spacing_rules(&l.name) {
-            return Err(format!("layer {}: a TWOWIDTHS table — its last entry is not bound", l.name).into());
-        }
-        ext[*level as usize] = spacing;
+        let table = db.layer_two_widths_spacing_table(&l.name)?;
+        ext[*level as usize] = spacing_with_two_widths(spacing, table.as_ref().map_or(&[], |t| &t.spacing));
     }
     Ok(ext)
+}
+
+/// The larger of a layer's spacing so far and the last column of its two-widths table's last row.
+/// ⛔ That one entry, not the table's largest: a table that is not increasing keeps its own order.
+fn spacing_with_two_widths(spacing: i32, table: &[Vec<i32>]) -> i32 {
+    table.last().and_then(|row| row.last()).map_or(spacing, |&last| spacing.max(last))
 }
 
 /// `extendObstructions`: a macro blocking layer±1 blocks the layer between, and the min/max
@@ -3560,5 +3564,20 @@ mod find_nets_list_tests {
         assert_eq!(names(super::find_nets_list(&all, None).unwrap()), ["a", "b", "c"]);
         assert_eq!(names(super::find_nets_list(&all, Some(&[])).unwrap()), ["a", "b", "c"]);
         assert_eq!(names(super::find_nets_list(&all, Some(&["c".to_string(), "a".to_string()])).unwrap()), ["c", "a"]);
+    }
+}
+
+#[cfg(test)]
+mod two_widths_halo_tests {
+    /// Rule (`findLayerExtensions`): a macro's halo is also at least the LAST entry of the layer's
+    /// two-widths table (its last row's last column), whatever the other entries are; a layer
+    /// without a table keeps its spacing.
+    #[test]
+    fn the_halo_takes_the_tables_last_entry_only() {
+        let f = super::spacing_with_two_widths;
+        assert_eq!(f(100, &[]), 100);
+        assert_eq!(f(100, &[vec![64, 80], vec![80, 240]]), 240);
+        assert_eq!(f(300, &[vec![64, 80], vec![80, 240]]), 300);
+        assert_eq!(f(100, &[vec![64, 900], vec![80, 120]]), 120, "not the table's largest");
     }
 }
