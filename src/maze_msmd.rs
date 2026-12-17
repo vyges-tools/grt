@@ -155,6 +155,9 @@ pub fn maze_route_msmd_sequential(
         let net = &nets[id];
         let nn = net.ndr_net(id);
         let routelens: Vec<i32> = state[id].tree.as_ref().expect("tree").routes.iter().map(|r| r.routelen).collect();
+        // The tree as the search and the surgery read it: built at the net's first rerouted edge and
+        // kept in step after each one. Built per edge, it made a net of n edges cost n copies of it.
+        let mut lists: Option<TreeLists> = None;
         for oe in netedge_order_dec(&routelens) {
             let eid = oe.edge_id;
             let st = &mut state[id];
@@ -162,6 +165,9 @@ pub fn maze_route_msmd_sequential(
             let e = t.edges[eid];
             let (p1, p2) = ((t.nodes[e.n1].x as i32, t.nodes[e.n1].y as i32), (t.nodes[e.n2].x as i32, t.nodes[e.n2].y as i32));
             t.edges[eid].len = (p2.0 - p1.0).abs() + (p2.1 - p1.1).abs();
+            if let Some(l) = lists.as_mut() {
+                l.sedges[eid].len = t.edges[eid].len;
+            }
             if t.edges[eid].len <= p.maze_edge_threshold {
                 continue;
             }
@@ -190,7 +196,8 @@ pub fn maze_route_msmd_sequential(
                 give_back_committed(&mut grid.g.for_net(&nn), &r.grids, r.routelen as usize, nn.edge_cost);
             }
             // The search.
-            let (maze_nodes, maze_edges) = (maze_nodes_of(t), maze_edges_of(t));
+            let lists = lists.get_or_insert_with(|| TreeLists::of(t));
+            debug_assert!(*lists == TreeLists::of(t), "net {id} edge {eid}: the kept lists left the tree");
             let outcome = {
                 let g = &*grid.g;
                 // `pos = (int) getUsageNDRAware(net, …, getUsageRedH/V) + L × last` (#11963).
@@ -220,7 +227,7 @@ pub fn maze_route_msmd_sequential(
                     relax: &relax,
                     rip_up_says_reroute: true,
                 };
-                route_one_edge_on(&mut search, &maze_nodes, &maze_edges, eid, &ctx)?
+                route_one_edge_on(&mut search, &lists.nodes, &lists.maze_edges, eid, &ctx)?
             };
             let EdgeOutcome::Routed { path, corr_edge, .. } = outcome else {
                 return Err(format!("net {id} edge {eid}: the search did not route"));
@@ -228,18 +235,18 @@ pub fn maze_route_msmd_sequential(
             let corr = |pt: (i32, i32)| corr_edge_at(&corr_edge, pt).expect("a path end is a seed");
 
             // The surgery, on the surgery's lists, then written back.
-            let mut nodes = maze_nodes;
-            let mut sedges = surgery_edges_of(t);
+            let TreeLists { nodes, sedges, .. } = &mut *lists;
             let (e1, e2) = (path[0], *path.last().expect("a path has points"));
             let nt = t.num_terminals;
             let n2 = e.n2;
-            let n1 = attach_path_end(&mut nodes, &mut sedges, nt, e.n1, n2, p1, e1, eid, &corr)?;
-            attach_path_end(&mut nodes, &mut sedges, nt, e.n2, n1, p2, e2, eid, &corr)?;
-            write_back(t, &nodes, &sedges);
+            let n1 = attach_path_end(nodes, sedges, nt, e.n1, n2, p1, e1, eid, &corr)?;
+            attach_path_end(nodes, sedges, nt, e.n2, n1, p2, e2, eid, &corr)?;
+            lists.write_back(t);
 
             let r = &mut t.routes[eid];
             (r.grids, r.routelen, r.kind) = (path.clone(), path.len() as i32 - 1, RouteKind::MazeRoute);
             t.edges[eid].len = (e1.0 - e2.0).abs() + (e1.1 - e2.1).abs();
+            lists.take_edge(t, eid);
             let mut g = grid.g.for_net(&nn);
             use crate::estimate::Usage2d;
             for w in path.windows(2) {
@@ -317,6 +324,53 @@ pub fn attach_path_end(
     Ok(n)
 }
 
+/// One net's tree in the forms the search ([`MazeNode`], [`MazeEdge`]) and the surgery
+/// ([`SurgeryEdge`]) read. Between two rerouted edges it equals [`TreeLists::of`] the tree.
+#[derive(Debug, PartialEq)]
+struct TreeLists {
+    nodes: Vec<MazeNode>,
+    maze_edges: Vec<MazeEdge>,
+    sedges: Vec<SurgeryEdge>,
+}
+
+impl TreeLists {
+    fn of(t: &StTree) -> TreeLists {
+        TreeLists { nodes: maze_nodes_of(t), maze_edges: maze_edges_of(t), sedges: surgery_edges_of(t) }
+    }
+
+    /// Edge `j` as the tree now has it.
+    fn take_edge(&mut self, t: &StTree, j: usize) {
+        let (e, r) = (&t.edges[j], &t.routes[j]);
+        let (m, s) = (&mut self.maze_edges[j], &mut self.sedges[j]);
+        let len = r.routelen.max(0) as usize;
+        (m.n1, m.n2, m.routelen) = (e.n1, e.n2, len);
+        (s.n1, s.n2, s.routelen, s.len) = (e.n1, e.n2, len, e.len);
+        s.is_maze_route = r.kind == RouteKind::MazeRoute;
+        (s.n1a, s.n2a) = t.edge_reg.get(j).and_then(|g| g.alias).unwrap_or((0, 0));
+        if m.grids != r.grids {
+            m.grids.clone_from(&r.grids);
+        }
+        if s.grids != r.grids {
+            s.grids.clone_from(&r.grids);
+        }
+    }
+
+    /// The surgery's result onto the tree, and the lists back in step with it.
+    fn write_back(&mut self, t: &mut StTree) {
+        write_back(t, &self.nodes, &self.sedges);
+        while self.maze_edges.len() < self.sedges.len() {
+            self.maze_edges.push(MazeEdge { n1: 0, n2: 0, routelen: 0, grids: Vec::new() });
+        }
+        for j in 0..self.sedges.len() {
+            self.take_edge(t, j);
+        }
+        // A tree without the registers: what the surgery set there was not kept.
+        for (i, n) in self.nodes.iter_mut().enumerate().skip(t.walk.len()) {
+            n.stack_alias = i;
+        }
+    }
+}
+
 fn maze_nodes_of(t: &StTree) -> Vec<MazeNode> {
     (0..t.nodes.len())
         .map(|i| MazeNode {
@@ -377,7 +431,9 @@ fn write_back(t: &mut StTree, nodes: &[MazeNode], edges: &[SurgeryEdge]) {
         }
         t.edges[j] = crate::lroute::TreeEdge { n1: e.n1, n2: e.n2, len: e.len };
         let r = &mut t.routes[j];
-        r.grids = e.grids.clone();
+        if r.grids != e.grids {
+            r.grids.clone_from(&e.grids);
+        }
         r.routelen = e.routelen as i32;
         if e.is_maze_route {
             r.kind = RouteKind::MazeRoute;
