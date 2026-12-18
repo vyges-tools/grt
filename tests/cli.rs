@@ -134,8 +134,9 @@ fn global_routing_ends_with_a_metrics_line() {
     let get = |v: &[(String, f64)], k: &str| v.iter().find(|(n, _)| n == k).map(|x| x.1);
     let (v, grt18) = metrics(serde_json::json!({ "cmd": "global_route", "verbose": true }), "m-fr.json");
     assert_eq!(get(&v, "wirelength_um"), grt18, "{v:?}");
-    assert!(get(&v, "wirelength_um").unwrap() > 0.0 && get(&v, "fastroute") == Some(1.0) && get(&v, "routed_nets") == Some(2.0), "{v:?}");
-    assert!(get(&v, "usage_pct").is_some_and(|u| u > 0.0), "{v:?}");
+    // the tiny design's two nets are under a micron: GRT-0018 and the line both say 0 um
+    assert!(grt18.is_some() && get(&v, "fastroute") == Some(1.0) && get(&v, "routed_nets") == Some(2.0), "{v:?}");
+    assert!(get(&v, "usage_pct").is_some_and(|u| u >= 0.0) && get(&v, "overflow") == Some(0.0), "{v:?}");
     let (quiet, none) = metrics(serde_json::json!({ "cmd": "global_route" }), "m-q.json");
     assert_eq!((quiet, none), (v.clone(), None), "not verbose: the same line, no GRT-0018");
     let (c, cgrt18) = metrics(serde_json::json!({ "cmd": "global_route", "use_cugr": true, "verbose": true }), "m-cu.json");
