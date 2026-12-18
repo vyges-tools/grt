@@ -169,6 +169,7 @@ pub fn congestion_loop(
     grid: &mut BrkGrid<'_>,
     timer_slack: TimerSlack<'_>,
     guard: &crate::estimate::EdgeUsageGuard,
+    flutes: crate::brk_rsmt::Flutes<'_>,
     on: &mut dyn FnMut(&LoopEvent, &crate::graph2d::Graph2d, &[NetState]),
 ) -> Result<LoopEnd, String> {
     const ENLARGE: i32 = 15;
@@ -239,7 +240,7 @@ pub fn congestion_loop(
         }
         // The timer runs only where the pass reads it (a computed read costs a full timing).
         let slacks = if reads { timer_slack.for_call(k, SlackRead::Partial, state)? } else { None };
-        slack_th.set(maze_route_msmd_sequential(p, net_ids, nets, state, grid, slacks.as_deref())?.slack_th);
+        slack_th.set(maze_route_msmd_sequential(p, net_ids, nets, state, grid, slacks.as_deref(), flutes)?.slack_th);
         Ok(())
     };
 

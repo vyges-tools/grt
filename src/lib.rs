@@ -104,6 +104,7 @@ pub use graph2d::{Graph2d, NetUsage};
 pub mod route_l;
 pub mod maze_phase;
 pub mod maze_msmd;
+pub mod reinit_tree;
 pub mod congestion_loop;
 /// The liberty facts global routing reads — in the estimator crate, which needs them too.
 pub use vyges_est::liberty as liberty_clk;

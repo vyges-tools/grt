@@ -260,7 +260,7 @@ pub fn fastroute_run(inp: &RunInputs<'_>, state: &mut [NetState], obs: &mut dyn 
         has_ndr: inp.attrs.iter().map(|a| a.has_ndr).collect(),
     };
     let timed = crate::dbg::stage("mazeRouteMSMD loop");
-    let end = congestion_loop(&start, ids, &mut nets_own, state, &mut grid!(), inp.timer_slack, &guard, &mut |ev, g, st| {
+    let end = congestion_loop(&start, ids, &mut nets_own, state, &mut grid!(), inp.timer_slack, &guard, inp.flutes, &mut |ev, g, st| {
         flush_edge_usage!(g, st);
         let _ = obs.stage(Stage::Loop(ev), g, None, st);
     })?;

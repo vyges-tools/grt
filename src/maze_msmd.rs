@@ -8,18 +8,20 @@
 //! [`update_route_type2`], [`rewire_after_type2`]). This module is the call sequence over them, and
 //! the adapter between the router's tree and the surgery's node/edge lists.
 //!
-//! ⚠️ Not transcribed, and refused rather than guessed: the rebuild after a failed surgery
-//! (`reInitTree`, which no corpus pass reaches). The snapshot-batched variant is a separate mode.
+//! A failed type-2 surgery rebuilds the net from its pins ([`reinit_tree`]) and starts it again.
+//! ⚠️ A failed type-1 surgery is an error, as the reference's is with `-verbose` (GRT-169); without
+//! it the reference rebuilds there too. The snapshot-batched variant is a separate mode.
 //! The partial-slack pass needs the timer's per-net slack, and is refused without one.
 
 use crate::graph2d::NDR_DEFICIT_COST;
-use crate::brk_rsmt::{BrkGrid, NetState, RouteKind, RsmtNet, StTree};
+use crate::brk_rsmt::{BrkGrid, Flutes, NetState, RouteKind, RsmtNet, StTree};
 use crate::lroute::TreeNode;
 use crate::maze::{
     netedge_order_dec, rewire_after_type2, route_one_edge_on, split_edge, update_route_type1, update_route_type2, EdgeContext, EdgeOutcome,
     MazeEdge, MazeNode, MazeSearch, RelaxInputs, SurgeryEdge,
 };
 use crate::mazecost::CostParams;
+use crate::reinit_tree::reinit_tree;
 use crate::ripup::{order_trees_for_ripup, OrderTree};
 use crate::ripup_route::{give_back_committed, needs_ripup_check, CriticalCheck, RipupReason};
 use crate::spiral::{EdgeReg, SpiralNode};
@@ -138,6 +140,7 @@ pub fn maze_route_msmd_sequential(
     state: &mut [NetState],
     grid: &mut BrkGrid<'_>,
     timer_slack: Option<&[f32]>,
+    flutes: Flutes<'_>,
 ) -> Result<MsmdResult, String> {
     let mut slack_th = p.slack_th;
     let order: Vec<usize> = if p.ordering {
@@ -151,7 +154,10 @@ pub fn maze_route_msmd_sequential(
     };
     let dims = (grid.g.est.x_grids as i32, grid.g.est.y_grids as i32);
     let mut search = MazeSearch::new(dims.0 as usize + 1, dims.1 as usize + 1);
-    for id in order {
+    let mut order = order.into_iter();
+    let mut again: Option<usize> = None;
+    let mut rebuilds = 0;
+    while let Some(id) = again.take().or_else(|| order.next()) {
         let net = &nets[id];
         let nn = net.ndr_net(id);
         let routelens: Vec<i32> = state[id].tree.as_ref().expect("tree").routes.iter().map(|r| r.routelen).collect();
@@ -239,8 +245,23 @@ pub fn maze_route_msmd_sequential(
             let (e1, e2) = (path[0], *path.last().expect("a path has points"));
             let nt = t.num_terminals;
             let n2 = e.n2;
-            let n1 = attach_path_end(nodes, sedges, nt, e.n1, n2, p1, e1, eid, &corr)?;
-            attach_path_end(nodes, sedges, nt, e.n2, n1, p2, e2, eid, &corr)?;
+            let attached = attach_path_end(nodes, sedges, nt, e.n1, n2, p1, e1, eid, &corr)
+                .and_then(|n1| attach_path_end(nodes, sedges, nt, e.n2, n1, p2, e2, eid, &corr));
+            match attached {
+                Ok(_) => {}
+                // The rest of the net's edges are left, and the SAME net is entered again with its
+                // new tree (`nidRPC--; break;`).
+                Err(AttachError::NotOnOtherEdge) => {
+                    rebuilds += 1;
+                    if rebuilds > MAX_REBUILDS {
+                        return Err(format!("net {id}: its tree was rebuilt {MAX_REBUILDS} times in one pass"));
+                    }
+                    reinit_tree(id, net, st, grid, flutes)?;
+                    again = Some(id);
+                    break;
+                }
+                Err(AttachError::NotOnOwnEdge(e)) => return Err(format!("GRT-169 net {id}: {e}")),
+            }
             lists.write_back(t);
 
             let r = &mut t.routes[eid];
@@ -260,6 +281,18 @@ pub fn maze_route_msmd_sequential(
         }
     }
     Ok(MsmdResult { slack_th })
+}
+
+/// The reference retries a rebuilt net without a bound; this stops a pass that would never end.
+const MAX_REBUILDS: usize = 10_000;
+
+/// The surgery could not place a path's end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachError {
+    /// `updateRouteType1`: the point is not on the node's own edge.
+    NotOnOwnEdge(String),
+    /// `updateRouteType2`: the point is not on the edge the seeding recorded there.
+    NotOnOtherEdge,
 }
 
 /// The tree edge the seeding recorded at `pt` — the reference's `corr_edge_[y][x]`, an array each
@@ -288,7 +321,7 @@ pub fn attach_path_end(
     end: (i32, i32),
     edge_id: usize,
     corr: &dyn Fn((i32, i32)) -> usize,
-) -> Result<usize, String> {
+) -> Result<usize, AttachError> {
     if end == at {
         return Ok(n);
     }
@@ -313,11 +346,11 @@ pub fn attach_path_end(
             std::mem::swap(&mut a1, &mut a2);
             std::mem::swap(&mut ea1, &mut ea2);
         }
-        update_route_type1(nodes, n, a1, a2, end, edges, ea1, ea2).map_err(|e| format!("reInitTree (not transcribed): {e}"))?;
+        update_route_type1(nodes, n, a1, a2, end, edges, ea1, ea2).map_err(AttachError::NotOnOwnEdge)?;
         (nodes[n].x, nodes[n].y) = end;
     } else {
         let (c1, c2) = (endpt1, endpt2);
-        update_route_type2(nodes, n, a1, a2, c1, c2, end, edges, ea1, ea2, ce).map_err(|e| format!("reInitTree (not transcribed): {e}"))?;
+        update_route_type2(nodes, n, a1, a2, c1, c2, end, edges, ea1, ea2, ce).map_err(|_| AttachError::NotOnOtherEdge)?;
         (nodes[n].x, nodes[n].y) = end;
         rewire_after_type2(nodes, edges, n, other, a1, a2, c1, c2, edge_id, ea1, ea2, ce);
     }

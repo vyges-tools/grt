@@ -1534,7 +1534,7 @@ fn the_congestion_loop_steps_enlarge_until_the_clamp() {
     let mut expands = Vec::new();
     let mut nets = nets;
     let guard = vyges_grt::EdgeUsageGuard::new(10, 10, vyges_grt::CongestionPolicy::Stop);
-    let _ = congestion_loop(&start, &[0], &mut nets, &mut state, &mut grid, vyges_grt::congestion_loop::TimerSlack::None, &guard, &mut |ev, _, _| {
+    let _ = congestion_loop(&start, &[0], &mut nets, &mut state, &mut grid, vyges_grt::congestion_loop::TimerSlack::None, &guard, &no_flute, &mut |ev, _, _| {
         if let LoopEvent::Before { params, .. } = ev {
             expands.push(params.expand);
         }
@@ -1575,7 +1575,7 @@ fn the_congestion_loop_checks_edge_usage_at_every_scan() {
     let start = LoopStart { pattern_max_overflow: 0, logistic_coef: 0.0, scan, overflow_iterations: 4, critical_nets_percentage: 0.0, has_ndr: vec![false] };
     let guard = vyges_grt::EdgeUsageGuard::new(10, 10, vyges_grt::CongestionPolicy::Allow);
     let mut per_after = Vec::new();
-    congestion_loop(&start, &[0], &mut nets, &mut state, &mut grid, vyges_grt::congestion_loop::TimerSlack::None, &guard, &mut |ev, _, _| {
+    congestion_loop(&start, &[0], &mut nets, &mut state, &mut grid, vyges_grt::congestion_loop::TimerSlack::None, &guard, &no_flute, &mut |ev, _, _| {
         if let LoopEvent::After { .. } = ev {
             per_after.push(guard.take().iter().map(|v| (v.x, v.y, v.horizontal)).collect::<Vec<_>>());
         }
@@ -1586,7 +1586,7 @@ fn the_congestion_loop_checks_edge_usage_at_every_scan() {
 
     // Without -allow_congestion the first scan stops the loop with the error.
     let stop = vyges_grt::EdgeUsageGuard::new(10, 10, vyges_grt::CongestionPolicy::Stop);
-    let e = congestion_loop(&start, &[0], &mut nets, &mut state, &mut grid, vyges_grt::congestion_loop::TimerSlack::None, &stop, &mut |_, _, _| {})
+    let e = congestion_loop(&start, &[0], &mut nets, &mut state, &mut grid, vyges_grt::congestion_loop::TimerSlack::None, &stop, &no_flute, &mut |_, _, _| {})
         .expect_err("over the limit stops");
     assert!(e.starts_with("GRT-0228: Horizontal edge usage exceeds the maximum allowed. (70, 2) usage=1001"), "{e}");
 }
@@ -1717,7 +1717,7 @@ fn the_first_soft_ndr_demotion_restarts_the_loop_from_the_initial_routing() {
     let start = LoopStart { pattern_max_overflow: 0, logistic_coef: 0.0, scan, overflow_iterations: 20, critical_nets_percentage: 0.0, has_ndr: vec![true] };
     let guard = vyges_grt::EdgeUsageGuard::new(10, 10, vyges_grt::CongestionPolicy::Allow);
     let mut before = Vec::new();
-    let end = congestion_loop(&start, &[0], &mut nets, &mut state, &mut grid, vyges_grt::congestion_loop::TimerSlack::None, &guard, &mut |ev, _, _| {
+    let end = congestion_loop(&start, &[0], &mut nets, &mut state, &mut grid, vyges_grt::congestion_loop::TimerSlack::None, &guard, &no_flute, &mut |ev, _, _| {
         if let LoopEvent::Before { params, schedule } = ev {
             before.push((params.iter, schedule.thresh_m, schedule.up_type));
         }
@@ -2034,4 +2034,53 @@ fn the_loop_demotes_an_ndr_net_that_misses_tracks_below_capacity() {
     };
     assert_eq!(demoted(1.0), vec![0], "1 NDR track for a 2-track net: deficit, demoted");
     assert_eq!(demoted(2.0), Vec::<usize>::new(), "room on the layer: kept");
+}
+
+fn no_flute(_: &[i32], _: &[i32], _: &[usize], _: i32) -> RsmtTree {
+    unreachable!("nets of two or three pins never call flute")
+}
+
+/// `reInitTree`: the net is built again from its pins and routed at once. ⛔ The old tree's demand
+/// stays charged; a straight edge charges the COMMITTED usage, an L the ESTIMATE only; the L is
+/// chosen on the committed usage, and a tie takes x first.
+#[test]
+fn a_rebuilt_net_keeps_the_old_demand_and_charges_straight_and_bent_edges_differently() {
+    // Pins (0,0), (4,0), (2,3): the Steiner point is the median, (2,0). Two straight edges along
+    // row 0 and one up column 2.
+    let (px, py) = ([0, 4, 2], [0, 0, 3]);
+    let n = net(&px, &py);
+    let mut g2d = Graph2d::new(8, 6, 1);
+    g2d.est.update_usage_h(6, 5, 1.0); // the old tree's, somewhere else
+    let caps = grid_caps(8, 6, 10);
+    let mut state = NetState::default();
+    let mut grid = BrkGrid { g: &mut g2d, red_h: &no_red, red_v: &no_red, caps: &caps, h_capacity: 10, v_capacity: 10, via_cost: 0.0 };
+    vyges_grt::reinit_tree::reinit_tree(0, &n, &mut state, &mut grid, &no_flute).expect("rebuilt");
+    let t = state.tree.as_ref().expect("a tree");
+    assert_eq!((t.nodes.len(), t.edges.len(), t.walk.len(), t.edge_reg.len()), (4, 3, 4, 3));
+    assert!(t.routes.iter().all(|r| r.kind == RouteKind::MazeRoute && r.grids.len() == r.routelen as usize + 1));
+    assert_eq!(t.routes.iter().map(|r| r.routelen).sum::<i32>(), 7);
+    let e = &grid.g.est;
+    assert_eq!((0..4).map(|x| e.usage_h(x, 0)).collect::<Vec<_>>(), [1; 4], "committed");
+    assert_eq!((0..3).map(|y| e.usage_v(2, y)).collect::<Vec<_>>(), [1; 3]);
+    assert_eq!(e.usage_h(6, 5), 1, "what the old tree charged is not given back");
+    assert!((0..4).all(|x| e.h(x, 0) == 0.0), "nothing on the estimate");
+
+    // Two pins on a diagonal: an L. Free grid: a tie, x first. With row 0 full: y first.
+    let (px, py) = ([1, 4], [0, 3]);
+    let n = net(&px, &py);
+    for full in [false, true] {
+        let mut g2d = Graph2d::new(8, 6, 1);
+        if full {
+            (0..7).for_each(|x| g2d.est.update_usage_h(x, 0, 20.0));
+        }
+        let mut state = NetState::default();
+        let mut grid = BrkGrid { g: &mut g2d, red_h: &no_red, red_v: &no_red, caps: &caps, h_capacity: 10, v_capacity: 10, via_cost: 0.0 };
+        vyges_grt::reinit_tree::reinit_tree(0, &n, &mut state, &mut grid, &no_flute).expect("rebuilt");
+        let bend = if full { (1, 3) } else { (4, 0) };
+        assert!(state.tree.as_ref().expect("tree").routes[0].grids.contains(&bend), "full row: {full}");
+        let e = &grid.g.est;
+        let row = if full { 3 } else { 0 };
+        assert_eq!((1..4).map(|x| e.h(x, row)).collect::<Vec<_>>(), [1.0; 3], "an L is on the estimate");
+        assert_eq!(e.usage_h(2, 3) + e.usage_v(4, 1) + e.usage_v(1, 1), 0, "and not on the committed usage");
+    }
 }
