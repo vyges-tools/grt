@@ -2411,6 +2411,30 @@ pub fn route_design_to(db: &mut Db, opts: &RouteOptions, stt: SteinerBuilder<'_>
         let secs = started.elapsed().as_secs();
         log.info("GRT", 303, format!("Global routing runtime = {:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60));
     }
+    // The metrics line (ours, not the reference's): the same totals, whatever -verbose says.
+    {
+        let lengths: Vec<Vec<i32>> = by_name.values()
+            .map(|r| r.iter().map(|g| (g.final_x - g.init_x).abs() + (g.final_y - g.init_y).abs()).collect())
+            .collect();
+        let total: i64 = lengths.iter().map(|r| crate::finish::compute_net_wirelength(r, t.core.tile_size) as i64).sum();
+        let usage = seen_g3.as_ref().map(|g3| {
+            let (mut r, mut d) = (0i64, 0i64);
+            for l in 0..g3.num_layers {
+                for (cap, use_, horizontal) in [(&g3.h_cap[l], &g3.h_usage[l], true), (&g3.v_cap[l], &g3.v_usage[l], false)] {
+                    for y in 0..yg {
+                        for x in 0..xg {
+                            if if horizontal { x + 1 < xg } else { y + 1 < yg } {
+                                r += i64::from(cap[y * xg + x]);
+                                d += i64::from(use_[y * xg + x]);
+                            }
+                        }
+                    }
+                }
+            }
+            if r == 0 { 0.0 } else { d as f64 / r as f64 * 100.0 }
+        });
+        crate::finish::emit_route_metrics("fastroute", crate::finish::wirelength_microns(total, db_units(db)), usage, f64::from(seen_overflow), by_name.len());
+    }
     // X — saveGuides over the block's nets, in its order.
     let total_overflow = seen_overflow;
     let guide_is_congested = total_overflow > 0 && !opts.allow_congestion;

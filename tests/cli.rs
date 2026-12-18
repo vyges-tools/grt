@@ -108,6 +108,41 @@ fn the_tiny_design_is_routed_and_its_guides_named() {
     assert!(std::fs::metadata(&guides).unwrap().len() > 0);
 }
 
+/// Every global route ends with one `VYGES-METRIC` line (ours, not the reference's), on both routers and
+/// whatever `-verbose` says; its wire length is the one GRT-0018 reports when verbose.
+#[test]
+fn global_routing_ends_with_a_metrics_line() {
+    // CUGR on the tiny design with a die a CUGR gcell fits in, as the CUGR trace test below makes it
+    let def = std::fs::read_to_string(data("tiny.def")).unwrap()
+        .replace("DIEAREA ( 0 0 ) ( 4000 2400 )", "DIEAREA ( 0 0 ) ( 8000 8000 )")
+        .replace("DO 12 STEP 200", "DO 40 STEP 200").replace("DO 20 STEP 200 LAYER", "DO 40 STEP 200 LAYER");
+    let big = tmp("metrics-big.def");
+    std::fs::write(&big, def).unwrap();
+    let metrics = |step: serde_json::Value, name: &str| -> (Vec<(String, f64)>, Option<f64>) {
+        let d = if step["use_cugr"] == true { big.to_str().unwrap().to_string() } else { data("tiny.def") };
+        let (o, _) = route(name, serde_json::json!({ "lefs": [data("tiny.lef")], "def": d, "steps": [step] }), &["--json"]);
+        assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+        let events: Vec<serde_json::Value> = String::from_utf8_lossy(&o.stderr).lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let lines: Vec<&serde_json::Value> = events.iter().filter(|e| e["code"] == "VYGES-METRIC").collect();
+        assert_eq!(lines.len(), 1, "one metrics line: {events:?}");
+        assert_eq!(lines[0]["stage"], "global_route");
+        let (stage, v) = vyges_events::metric::parse_metric_line(lines[0]["raw_msg"].as_str().unwrap()).expect("a metric line");
+        assert_eq!(stage, "global_route");
+        let grt18 = events.iter().find(|e| e["code"] == "GRT-0018").and_then(|e| e["raw_msg"].as_str()?.split_whitespace().nth(2)?.parse().ok());
+        (v, grt18)
+    };
+    let get = |v: &[(String, f64)], k: &str| v.iter().find(|(n, _)| n == k).map(|x| x.1);
+    let (v, grt18) = metrics(serde_json::json!({ "cmd": "global_route", "verbose": true }), "m-fr.json");
+    assert_eq!(get(&v, "wirelength_um"), grt18, "{v:?}");
+    assert!(get(&v, "wirelength_um").unwrap() > 0.0 && get(&v, "fastroute") == Some(1.0) && get(&v, "routed_nets") == Some(2.0), "{v:?}");
+    assert!(get(&v, "usage_pct").is_some_and(|u| u > 0.0), "{v:?}");
+    let (quiet, none) = metrics(serde_json::json!({ "cmd": "global_route" }), "m-q.json");
+    assert_eq!((quiet, none), (v.clone(), None), "not verbose: the same line, no GRT-0018");
+    let (c, cgrt18) = metrics(serde_json::json!({ "cmd": "global_route", "use_cugr": true, "verbose": true }), "m-cu.json");
+    assert_eq!(get(&c, "wirelength_um"), cgrt18, "{c:?}");
+    assert_eq!(get(&c, "cugr"), Some(1.0), "{c:?}");
+}
+
 /// Upstream rule (GlobalRouter.tcl, OpenROAD #12450): a `-use_cugr` call naming a FastRoute-only
 /// timing flag warns GRT-0717 before routing; the same call without one does not.
 #[test]

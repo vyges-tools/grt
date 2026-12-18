@@ -54,6 +54,42 @@ pub fn report_route_map(routes: &std::collections::BTreeMap<String, Vec<crate::G
     um
 }
 
+/// The route map's wire length in microns as [`report_route_map`] counts it, without logging.
+pub fn route_map_wirelength(routes: &std::collections::BTreeMap<String, Vec<crate::GSegment>>, tile_size: i32, units: DbUnits) -> i64 {
+    let total: i64 = routes.values()
+        .map(|r| compute_net_wirelength(&r.iter().map(|g| (g.final_x - g.init_x).abs() + (g.final_y - g.init_y).abs()).collect::<Vec<i32>>(), tile_size) as i64)
+        .sum();
+    wirelength_microns(total, units)
+}
+
+/// Resource, demand and overflow summed over every layer and both directions, as the total row of
+/// [`report_congestion`] sums them.
+pub fn congestion_totals(layers: &[CongestionLayer<'_>]) -> (i64, i64, i64) {
+    let (mut r, mut d, mut o) = (0i64, 0i64, 0i64);
+    for l in layers {
+        for &(cap, usage) in l.h_edges.iter().chain(l.v_edges) {
+            r += i64::from(cap);
+            d += i64::from(usage);
+            o += (i64::from(usage) - i64::from(cap)).max(0);
+        }
+    }
+    (r, d, o)
+}
+
+/// The end-of-routing metrics line (`VYGES-METRIC`, stage `global_route`), whatever `-verbose` says:
+/// wire length, usage (when the router has a 3D usage to report), total overflow and routed nets. Not
+/// part of the reference's output; a flow's results guard reads it.
+pub fn emit_route_metrics(router: &str, wirelength_um: i64, usage_pct: Option<f64>, overflow: f64, routed_nets: usize) {
+    let mut v: Vec<(&str, f64)> = vec![("wirelength_um", wirelength_um as f64)];
+    if let Some(u) = usage_pct {
+        v.push(("usage_pct", (u * 100.0).round() / 100.0));
+    }
+    v.push(("overflow", overflow));
+    v.push(("routed_nets", routed_nets as f64));
+    v.push((if router == "cugr" { "cugr" } else { "fastroute" }, 1.0));
+    vyges_events::metric::metric("vyges-grt", "global_route", &v);
+}
+
 /// One router layer's edges as the congestion report reads them: `(cap, usage)` per edge.
 pub struct CongestionLayer<'a> {
     pub name: &'a str,

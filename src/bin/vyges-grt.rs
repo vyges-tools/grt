@@ -1825,7 +1825,8 @@ fn run(job: &Value) -> Result<Value, Fail> {
                         if opts.verbose {
                             c.report_congestion(&mut log);
                         }
-                        vyges_grt::finish::report_route_map(&cg.routes, cg.jumper_grid.grid.tile_size, vyges_grt::global_route::db_units(&db), opts.verbose, &mut log);
+                        let wl = vyges_grt::finish::report_route_map(&cg.routes, cg.jumper_grid.grid.tile_size, vyges_grt::global_route::db_units(&db), opts.verbose, &mut log);
+                        vyges_grt::finish::emit_route_metrics("cugr", wl, None, f64::from(c.grid.total_overflow()), cg.routes.len());
                         // finishGlobalRouting → saveGuides(every net): a net with a route is
                         // rewritten, the others keep what they have. It also writes the router
                         // (`grt_use_cugr`) and, through updateDbCongestion, the gcell grid.
@@ -1876,7 +1877,8 @@ fn run(job: &Value) -> Result<Value, Fail> {
                     if opts.verbose {
                         r.init.cugr.report_congestion(&mut log);
                     }
-                    vyges_grt::finish::report_route_map(&g.routes, g.jumper_grid.grid.tile_size, vyges_grt::global_route::db_units(&db), opts.verbose, &mut log);
+                    let wl = vyges_grt::finish::report_route_map(&g.routes, g.jumper_grid.grid.tile_size, vyges_grt::global_route::db_units(&db), opts.verbose, &mut log);
+                    vyges_grt::finish::emit_route_metrics("cugr", wl, None, f64::from(r.init.cugr.grid.total_overflow()), g.routes.len());
                     // saveGuides replaces the guides of every net it routes; the others keep theirs.
                     for ng in &g.guides {
                         let named = ng.guides.iter().map(|x| (x.box_.x_min, x.box_.y_min, x.box_.x_max, x.box_.y_max, g.layer_names[&x.layer].clone())).collect();

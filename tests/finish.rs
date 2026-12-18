@@ -58,8 +58,14 @@ fn replay(g: &Value) -> Seen {
                 let layers: Vec<CongestionLayer<'_>> = (0..nl as usize)
                     .map(|l| CongestionLayer { name: names[l].as_str().expect("name"), h_edges: &h[l], v_edges: &v[l] })
                     .collect();
+                let before = log.len();
                 report_congestion(&layers, &mut log);
                 seen.tables += 1;
+                // the metrics line's totals are the table's Total row: resource, demand, total overflow
+                let total = log[before..].iter().map(|m| m.line()).find(|l| l.starts_with("Total")).expect("a Total row");
+                let w: Vec<&str> = total.split_whitespace().collect();
+                let (r, d, o) = vyges_grt::finish::congestion_totals(&layers);
+                assert_eq!((r.to_string(), d.to_string(), o.to_string()), (w[1].to_string(), w[2].to_string(), w[8].to_string()), "{who}: {total}");
             }
             let lengths: Vec<Vec<i32>> = arr(&c["lengths"]).iter().map(|r| arr(r).iter().map(int).collect()).collect();
             let def_units = int(&c["def_units"]);
@@ -191,6 +197,8 @@ fn route_map_reports_every_entry_and_moving_segments_only() {
     let mut quiet: Vec<vyges_grt::log::Msg> = Vec::new();
     vyges_grt::finish::report_route_map(&routes, 600, units, false, &mut quiet);
     assert!(quiet.is_empty(), "both are verbose only");
+    // the metrics line counts the same wire length, without logging
+    assert_eq!(vyges_grt::finish::route_map_wirelength(&routes, 600, units), 5);
 }
 
 // Upstream rule (`computeWirelength`): `total_wirelength / block_->getDefUnits()` — the BLOCK's DEF
