@@ -567,3 +567,7 @@ impl EdgeUsageGuard {
 pub fn save_last_route_len(routelens: &[i32], last_routelens: &mut [i32]) {
     last_routelens.copy_from_slice(routelens);
 }
+
+#[cfg(kani)]
+#[path = "proofs/estimate.rs"]
+mod proofs;

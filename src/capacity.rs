@@ -190,7 +190,11 @@ pub fn compute_gcell_capacity(
     } else {
         (r.x_min, r.x_max)
     };
+    tracks_between(min_bound, max_bound, track_init, track_pitch, track_count)
+}
 
+/// The tracks from `min_bound` up to, not including, `max_bound`: see [`compute_gcell_capacity`].
+fn tracks_between(min_bound: i32, max_bound: i32, track_init: i32, track_pitch: i32, track_count: i32) -> i32 {
     let mut first_track = if min_bound <= track_init {
         0
     } else {
@@ -444,6 +448,10 @@ pub fn init_edges_capacity_per_layer(c: &EdgeCapacities) -> (Vec<CapNdr>, Vec<Ca
     }
     (h, v)
 }
+
+#[cfg(kani)]
+#[path = "proofs/capacity.rs"]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

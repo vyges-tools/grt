@@ -186,6 +186,10 @@ pub fn set_dbvia_wire_r(res_ui: f64, r_scale: f32) -> f64 {
     res_ui * f64::from(r_scale)
 }
 
+#[cfg(kani)]
+#[path = "proofs/pricing.rs"]
+mod proofs;
+
 #[cfg(test)]
 mod layer_rc_tests {
     use super::*;

@@ -175,3 +175,7 @@ pub fn build_layer_grid(inp: &TableInputs<'_>, range: &mut LayerRange) -> Vec<Ve
     }
     grid
 }
+
+#[cfg(kani)]
+#[path = "proofs/layertable.rs"]
+mod proofs;

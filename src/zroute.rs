@@ -225,7 +225,7 @@ pub fn newroute_z<G: Usage2d + ?Sized>(
         }
     }
 
-    let cost = f64::from(edge_cost);
+    charge_z(grid, (x1, y1), (x2, y2), hvh, best_z, f64::from(edge_cost));
     if hvh {
         // ⚠️ Both endpoints take the SAME mark here, unlike the single-bend route where they are
         // crossed — a Z leaves and arrives horizontally.
@@ -233,25 +233,32 @@ pub fn newroute_z<G: Usage2d + ?Sized>(
         mark_h(&mut nodes[n2a].status);
         nodes[n1a].h_id += 1;
         nodes[n2a].h_id += 1;
-        grid.update_h(x1, best_z, y1, cost);
-        grid.update_h(best_z, x2, y2, cost);
-        grid.update_v(best_z, ymin, ymax, cost);
     } else {
         mark_v(&mut nodes[n1a].status);
         mark_v(&mut nodes[n2a].status);
         nodes[n1a].l_id += 1;
         nodes[n2a].l_id += 1;
-        if y1_smaller {
-            grid.update_v(x1, y1, best_z, cost);
-            grid.update_v(x2, best_z, y2, cost);
-        } else {
-            grid.update_v(x2, y2, best_z, cost);
-            grid.update_v(x1, best_z, y1, cost);
-        }
-        grid.update_h(x1, x2, best_z, cost);
     }
 
     ZChoice { hvh, z_point: best_z }
+}
+
+/// Charge a two-bend route: along the row, the column `z` and the row again (`hvh`), or the column, the row `z` and the column.
+pub(crate) fn charge_z<G: Usage2d + ?Sized>(grid: &mut G, (x1, y1): (i32, i32), (x2, y2): (i32, i32), hvh: bool, z: i32, cost: f64) {
+    if hvh {
+        grid.update_h(x1, z, y1, cost);
+        grid.update_h(z, x2, y2, cost);
+        grid.update_v(z, y1.min(y2), y1.max(y2), cost);
+    } else {
+        if y1 < y2 {
+            grid.update_v(x1, y1, z, cost);
+            grid.update_v(x2, z, y2, cost);
+        } else {
+            grid.update_v(x2, y2, z, cost);
+            grid.update_v(x1, z, y1, cost);
+        }
+        grid.update_h(x1, x2, z, cost);
+    }
 }
 
 /// Z-route one edge of a TWO-terminal net — the reference's `newrouteZ_edge`.

@@ -150,3 +150,7 @@ pub fn logistic_coefficient(previous: f32, max_overflow: i32, extra: i32) -> f32
     let denom = 1.0 + ((max_overflow + extra) as f32).ln();
     (2.0 / denom).max(previous)
 }
+
+#[cfg(kani)]
+#[path = "proofs/ripup.rs"]
+mod proofs;

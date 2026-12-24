@@ -340,3 +340,7 @@ impl CriticalCheck {
         self.slack <= self.critical_slack && self.slack > f32::MIN.ceil() && delta >= 2.0
     }
 }
+
+#[cfg(kani)]
+#[path = "proofs/ripup_route.rs"]
+mod proofs;
